@@ -1,0 +1,34 @@
+#!/bin/sh
+# Read only exported task events from a running sales scheduler.
+set -eu
+cd "$(dirname "$0")/.."
+sales="${1:-../airflow-sales-pipeline}"
+mkdir -p local-events
+tmp=$(mktemp local-events/.import.XXXXXX)
+trap 'rm -f "$tmp"' EXIT
+(cd "$sales" && ./scripts/manual-compose exec -T airflow-scheduler python - <<'PY'
+import json
+from src.common.minio_client import get_bytes,list_keys
+from src.common.config import load_settings
+bucket = load_settings().minio_landing_bucket
+for key in list_keys(bucket,"ops/"):
+    if key.endswith(".json") and any("/"+dag+"/" in key for dag in ("ingest_minio_files","ingest_api_orders")):
+        e = json.loads(get_bytes(bucket,key))
+        print(json.dumps(e))
+PY
+) > "$tmp"
+docker compose run --rm --no-deps -T -v "$PWD/local-events:/import" --user "$(id -u):$(id -g)" check python -c '
+import json,sys
+from pathlib import Path
+from pipelineiq.events import validate
+from pipelineiq.storage import digest,encode
+n=0
+for line in sys.stdin:
+    data=encode(validate(json.loads(line)))
+    key=digest(data)
+    temp=Path("/import/"+key+".part")
+    temp.write_bytes(data)
+    temp.replace(temp.with_suffix(".json"))
+    n+=1
+print(f"Validated {n} events. Run sync_sales_runs or wait for the next refresh.")
+' < "$tmp"

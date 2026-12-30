@@ -1,0 +1,144 @@
+name: pipelineiq
+x-reader: &reader
+  PGHOST: db
+  PGDATABASE: pipelineiq
+  PGUSER: iq_reader
+  PGPASSWORD: ${READER_PASSWORD:?Run scripts/configure}
+  OLLAMA_URL: http://ollama:11434
+x-writer: &writer
+  <<: *reader
+  PGUSER: iq_writer
+  PGPASSWORD: ${WRITER_PASSWORD}
+  S3_PASSWORD: ${S3_PASSWORD}
+  S3_ENDPOINT: http://minio:9000
+x-app: &app
+  image: pipelineiq-app:dev
+  build: .
+  volumes:
+    - ./pipelineiq:/app/pipelineiq:ro
+
+x-airflow: &airflow
+  image: pipelineiq-airflow:dev
+  build:
+    context: .
+    dockerfile: Dockerfile.airflow
+  environment:
+    <<: *writer
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__PARALLELISM: 3
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://iq_airflow:${AIRFLOW_PASSWORD}@db/iq_airflow
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow:8080/execution/
+    AIRFLOW__API_AUTH__JWT_SECRET: ${JWT_KEY}
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: admin:admin
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_PASSWORDS_FILE: /opt/airflow/config/passwords.json
+    AIRFLOW__DAG_PROCESSOR__REFRESH_INTERVAL: 10
+    AIRFLOW__API__WORKERS: 1
+
+    PYTHONDONTWRITEBYTECODE: "1"
+  volumes:
+    - ./pipelineiq:/opt/airflow/pipelineiq:ro
+    - ./dags:/opt/airflow/dags:ro
+    - ./knowledge:/opt/airflow/knowledge:ro
+    - ./fixtures:/opt/airflow/fixtures:ro
+    - ./local-events:/opt/airflow/local-events:ro
+    - ./scripts:/opt/airflow/scripts:ro
+    - logs:/opt/airflow/logs
+    - config:/opt/airflow/config
+services:
+  db:
+    image: pgvector/pgvector:pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30
+    environment:
+      POSTGRES_PASSWORD: ${ADMIN_PASSWORD}
+      POSTGRES_DB: pipelineiq
+      WRITER_PASSWORD: ${WRITER_PASSWORD}
+      READER_PASSWORD: ${READER_PASSWORD}
+      AIRFLOW_PASSWORD: ${AIRFLOW_PASSWORD}
+    volumes:
+      - data:/var/lib/postgresql/data
+      - ./sql:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "localhost", "-U", "postgres"]
+      interval: 3s
+      retries: 30
+  minio:
+    image: pgsty/minio@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: pipelineiq
+      MINIO_ROOT_PASSWORD: ${S3_PASSWORD}
+    ports: ["127.0.0.1:9101:9001"]
+    volumes: ["objects:/data"]
+  ollama:
+    image: ollama/ollama@sha256:668c3d617fb5909328accbb74eb435e2fde5573a6b8227636c6d90fa0abf52b5
+    environment:
+      OLLAMA_NO_CLOUD: "1"
+      OLLAMA_NUM_PARALLEL: 1
+      OLLAMA_MAX_LOADED_MODELS: 2
+    volumes: ["models:/root/.ollama"]
+  init:
+    <<: *airflow
+    user: "0:0"
+    entrypoint: ["/bin/bash"]
+    command: ["-ec", "echo '{\"admin\":\"${AIRFLOW_PASSWORD}\"}' > config/passwords.json && chown -R 50000:0 config logs && airflow db migrate"]
+    depends_on:
+      db: {condition: service_healthy}
+  airflow:
+    <<: *airflow
+    command: api-server
+    ports: ["127.0.0.1:8180:8080"]
+    depends_on:
+      init: {condition: service_completed_successfully}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 5s
+      retries: 30
+  scheduler:
+    <<: *airflow
+    command: scheduler
+    depends_on:
+      airflow: {condition: service_healthy}
+      minio: {condition: service_started}
+      ollama: {condition: service_started}
+  processor:
+    <<: *airflow
+    command: dag-processor
+    depends_on:
+      init: {condition: service_completed_successfully}
+  api:
+    <<: *app
+    command: uvicorn pipelineiq.api:app --host 0.0.0.0 --port 8000
+    environment: *reader
+    ports: ["127.0.0.1:8100:8000"]
+    depends_on:
+      db: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8000/health')"]
+      interval: 5s
+      retries: 30
+  ui:
+    <<: *app
+    command: streamlit run pipelineiq/ui.py --server.address=0.0.0.0 --theme.base=light --theme.primaryColor=#08746F --browser.gatherUsageStats=false --server.fileWatcherType=none
+    ports: ["127.0.0.1:8501:8501"]
+    depends_on:
+      api: {condition: service_healthy}
+  check:
+    <<: *app
+    profiles: [test]
+    environment:
+      <<: *writer
+      READER_PASSWORD: ${READER_PASSWORD}
+    volumes:
+      - ./pipelineiq:/app/pipelineiq:ro
+      - ./tests:/app/tests:ro
+      - ./knowledge:/app/knowledge:ro
+      - ./fixtures:/app/fixtures:ro
+      - ./incident-eval.csv:/app/incident-eval.csv:ro
+    command: python -m pytest -p no:cacheprovider -q
+volumes:
+  models:
+  objects:
+  data:
+  logs:
+  config:

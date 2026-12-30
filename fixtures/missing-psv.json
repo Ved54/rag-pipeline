@@ -1,0 +1,173 @@
+[
+  {
+    "dag_id": "ingest_minio_files",
+    "run_id": "manual__2026-12-24T13:44:55.254670+00:00",
+    "task_id": "discover_formats",
+    "map_index": -1,
+    "attempt": 1,
+    "state": "discovered",
+    "ds": "2025-06-01",
+    "event_time": "2026-12-24T13:44:57.660113+00:00",
+    "metrics": {
+      "expected": [
+        "csv",
+        "json",
+        "parquet",
+        "psv",
+        "xlsx"
+      ],
+      "observed": [
+        "csv",
+        "json",
+        "parquet",
+        "xlsx"
+      ]
+    }
+  },
+  {
+    "dag_id": "ingest_minio_files",
+    "run_id": "manual__2026-12-24T13:44:55.254670+00:00",
+    "task_id": "discover_formats",
+    "map_index": -1,
+    "attempt": 1,
+    "state": "retry",
+    "ds": "2025-06-01",
+    "event_time": "2026-12-24T13:44:57.670792+00:00",
+    "metrics": {
+      "error_type": "ValueError",
+      "http_status": null
+    }
+  },
+  {
+    "dag_id": "ingest_minio_files",
+    "run_id": "manual__2026-12-24T13:44:55.254670+00:00",
+    "task_id": "discover_formats",
+    "map_index": -1,
+    "attempt": 2,
+    "state": "discovered",
+    "ds": "2025-06-01",
+    "event_time": "2026-12-24T13:45:15.186988+00:00",
+    "metrics": {
+      "expected": [
+        "csv",
+        "json",
+        "parquet",
+        "psv",
+        "xlsx"
+      ],
+      "observed": [
+        "csv",
+        "json",
+        "parquet",
+        "psv",
+        "xlsx"
+      ]
+    }
+  },
+  {
+    "dag_id": "ingest_minio_files",
+    "run_id": "manual__2026-12-24T13:44:55.254670+00:00",
+    "task_id": "ingest_format",
+    "map_index": 0,
+    "attempt": 1,
+    "state": "success",
+    "ds": "2025-06-01",
+    "event_time": "2026-12-24T13:45:15.958325+00:00",
+    "metrics": {
+      "source_system": "minio_csv",
+      "input_uri": "s3://sales-landing/dt=2025-06-01/format=csv/orders.csv",
+      "output_uri": "s3://sales-bronze/dt=2025-06-01/source=minio_csv/data.parquet",
+      "row_count": 28,
+      "null_order_ids": 1,
+      "null_timestamps": 1
+    }
+  },
+  {
+    "dag_id": "ingest_minio_files",
+    "run_id": "manual__2026-12-24T13:44:55.254670+00:00",
+    "task_id": "ingest_format",
+    "map_index": 3,
+    "attempt": 1,
+    "state": "success",
+    "ds": "2025-06-01",
+    "event_time": "2026-12-24T13:45:15.982703+00:00",
+    "metrics": {
+      "source_system": "minio_psv",
+      "input_uri": "s3://sales-landing/dt=2025-06-01/format=psv/orders.txt",
+      "output_uri": "s3://sales-bronze/dt=2025-06-01/source=minio_psv/data.parquet",
+      "row_count": 28,
+      "null_order_ids": 1,
+      "null_timestamps": 1
+    }
+  },
+  {
+    "dag_id": "ingest_minio_files",
+    "run_id": "manual__2026-12-24T13:44:55.254670+00:00",
+    "task_id": "ingest_format",
+    "map_index": 1,
+    "attempt": 1,
+    "state": "success",
+    "ds": "2025-06-01",
+    "event_time": "2026-12-24T13:45:15.986522+00:00",
+    "metrics": {
+      "source_system": "minio_json",
+      "input_uri": "s3://sales-landing/dt=2025-06-01/format=json/orders.json",
+      "output_uri": "s3://sales-bronze/dt=2025-06-01/source=minio_json/data.parquet",
+      "row_count": 28,
+      "null_order_ids": 1,
+      "null_timestamps": 1
+    }
+  },
+  {
+    "dag_id": "ingest_minio_files",
+    "run_id": "manual__2026-12-24T13:44:55.254670+00:00",
+    "task_id": "ingest_format",
+    "map_index": 2,
+    "attempt": 1,
+    "state": "success",
+    "ds": "2025-06-01",
+    "event_time": "2026-12-24T13:45:15.986657+00:00",
+    "metrics": {
+      "source_system": "minio_parquet",
+      "input_uri": "s3://sales-landing/dt=2025-06-01/format=parquet/orders.parquet",
+      "output_uri": "s3://sales-bronze/dt=2025-06-01/source=minio_parquet/data.parquet",
+      "row_count": 28,
+      "null_order_ids": 1,
+      "null_timestamps": 1
+    }
+  },
+  {
+    "dag_id": "ingest_minio_files",
+    "run_id": "manual__2026-12-24T13:44:55.254670+00:00",
+    "task_id": "ingest_format",
+    "map_index": 4,
+    "attempt": 1,
+    "state": "success",
+    "ds": "2025-06-01",
+    "event_time": "2026-12-24T13:45:16.021413+00:00",
+    "metrics": {
+      "source_system": "minio_xlsx",
+      "input_uri": "s3://sales-landing/dt=2025-06-01/format=xlsx/orders.xlsx",
+      "output_uri": "s3://sales-bronze/dt=2025-06-01/source=minio_xlsx/data.parquet",
+      "row_count": 28,
+      "null_order_ids": 1,
+      "null_timestamps": 1
+    }
+  },
+  {
+    "dag_id": "ingest_minio_files",
+    "run_id": "manual__2026-12-24T13:44:55.254670+00:00",
+    "task_id": "summarize_ingestion",
+    "map_index": -1,
+    "attempt": 1,
+    "state": "success",
+    "ds": "2025-06-01",
+    "event_time": "2026-12-24T13:45:16.765664+00:00",
+    "metrics": {
+      "files_processed": 5,
+      "total_rows": 140,
+      "total_null_order_ids": 5,
+      "total_null_timestamps": 5
+    }
+  }
+]

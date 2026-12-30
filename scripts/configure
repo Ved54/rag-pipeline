@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+[ ! -e .env ] || exit 0
+umask 077
+set -C
+{
+  for key in ADMIN_PASSWORD WRITER_PASSWORD READER_PASSWORD S3_PASSWORD AIRFLOW_PASSWORD JWT_KEY; do
+    secret=$(openssl rand -hex 24)
+    echo "$key=$secret"
+  done
+} > .env

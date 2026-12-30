@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+docker compose up -d ollama
+count=0
+until docker compose exec -T ollama ollama list >/dev/null 2>&1; do
+  count=$((count+1))
+  if [ "$count" -gt 60 ]; then echo "Ollama failed to start" >&2; exit 1; fi
+  sleep 2
+done
+for model in all-minilm:latest qwen2.5:1.5b; do
+  docker compose exec -T ollama ollama show "$model" >/dev/null 2>&1 ||
+    docker compose exec -T ollama ollama pull "$model"
+done
+docker compose exec -T ollama ollama list

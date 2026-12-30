@@ -1,0 +1,8 @@
+#!/bin/sh
+# Against a running, freshly indexed instance with the supplied documents.
+set -eu
+cd "$(dirname "$0")/.."
+docker compose exec -T scheduler python -m pip check
+docker compose run --rm --no-deps check python -m pip check
+docker compose run --rm --no-deps check
+docker compose run --rm --no-deps check python -m pipelineiq.evaluate

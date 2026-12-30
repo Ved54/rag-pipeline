@@ -1,0 +1,4 @@
+[
+  {"dag_id":"ingest_api_orders","run_id":"fixture__api_retry","ds":"2025-06-02","task_id":"extract_api_orders","map_index":-1,"attempt":1,"state":"retry","event_time":"2025-06-02T01:00:00+00:00","metrics":{"error_type":"RetryableAPIError","http_status":429}},
+  {"dag_id":"ingest_api_orders","run_id":"fixture__api_retry","ds":"2025-06-02","task_id":"extract_api_orders","map_index":-1,"attempt":2,"state":"success","event_time":"2025-06-02T01:01:00+00:00","metrics":{"source_system":"api","output_uri":"s3://sales-bronze/dt=2025-06-02/source=api/data.parquet","row_count":62,"null_order_ids":2,"null_timestamps":2}}
+]

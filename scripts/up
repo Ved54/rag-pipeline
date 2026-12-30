@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+scripts/configure
+mkdir -p local-events
+docker compose build api scheduler
+scripts/models
+docker compose run --rm --no-deps -T check python -c 'from pipelineiq.models import version,EMBED,CHAT;print(version(EMBED),version(CHAT))'
+docker compose up -d --wait --wait-timeout 240
+scripts/refresh
+echo "Open http://localhost:8501"

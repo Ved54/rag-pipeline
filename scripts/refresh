@@ -1,0 +1,31 @@
+#!/bin/sh
+# Launch real DAG runs and wait for their terminal states, including on a warm start.
+set -eu
+cd "$(dirname "$0")/.."
+query() {
+  docker compose exec -T db psql -XAt -U postgres -d iq_airflow -v ON_ERROR_STOP=1 -c "$1"
+}
+count=0
+while [ "$(query "SELECT count(*) FROM dag WHERE dag_id IN ('sync_sales_runs','index_knowledge') AND NOT is_paused")" != 2 ]; do
+    count=$((count+1))
+    if [ "$count" -gt 40 ]; then
+        docker compose exec -T scheduler airflow dags list-import-errors
+        echo "Check both DAGs are present and unpaused." >&2
+        exit 1
+    fi
+    sleep 3
+done
+id="manual__iq_$(date -u +%Y%m%dT%H%M%S)_$$"
+for dag in sync_sales_runs index_knowledge; do
+    docker compose exec -T scheduler airflow dags trigger "$dag" --run-id "$id"
+done
+for attempt in $(seq 1 120); do
+    states=$(query "SELECT string_agg(state,',' ORDER BY dag_id) FROM dag_run WHERE run_id='$id'")
+    case "$states" in
+        success,success) echo "Both refreshes succeeded."; exit 0;;
+        *failed*) echo "Refresh failed. Inspect run $id in Airflow." >&2; exit 1;;
+    esac
+    sleep 3
+done
+echo "Timeout waiting for $id" >&2
+exit 1
