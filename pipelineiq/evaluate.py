@@ -1,6 +1,8 @@
-"""Run on the checked-in examples. Grade the visible answer, not hidden context."""
+"""Score facts from fixture files, retrieval and optional model selection separately."""
 
 import csv
+import json
+import re
 from contextlib import closing
 from pathlib import Path
 
@@ -17,44 +19,128 @@ CASES = {
 }
 
 
+def fixture_total(scope):
+    name = "missing-psv" if scope == "files" else "api-retry"
+    events = json.loads(Path(f"fixtures/{name}.json").read_text())
+    destinations = {}
+    for e in events:
+        m = e["metrics"]
+        if "output_uri" in m:
+            if m["output_uri"] in destinations:
+                raise ValueError("Ambiguous evaluation fixture")
+            destinations[m["output_uri"]] = m["row_count"]
+    return sum(destinations.values())
+
+
+def valid_answer(case, result):
+    visible = " ".join([a["text"] for a in result["answer"]] + [result["notice"] or ""]).casefold()
+    ids = {a["id"] for a in result["answer"]}
+    if (
+        result["answer_type"] != case["answer_type"]
+        or case["expected_text"].casefold() not in visible
+        or not set(filter(None, case["required_ids"].split("|"))) <= ids
+        or any(word.casefold() in visible for word in case["prohibited"].split("|") if word)
+    ):
+        return False
+    if case["answer_type"] in {"unknown", "scope_mismatch", "policy"}:
+        return bool(result["notice"]) and not ids
+    total = fixture_total(case["scope"])
+    if result["report"]["reconciliation"]["total"] != total:
+        return False
+    # Reject extra contradictory claims, including in otherwise fluent prose.
+    numbers = re.findall(
+        r"\b([\d,]+)\s+(?:(?:bronze|api|minio|successful|distinct)\s+)?(?:rows?|records?)\b",
+        visible,
+    )
+    numbers += re.findall(
+        r"\b(?:row count|rows observed|total rows|total)\s*(?:is|was|:|=)\s*([\d,]+)", visible
+    )
+    if any(int(n.replace(",", "")) != total for n in numbers):
+        return False
+    return "B" not in ids or f"{total} bronze rows" in visible
+
+
+def grounded(result):
+    for item in result["answer"]:
+        key = item["id"]
+        if key.startswith("K"):
+            p = result["sources"][int(key[1:]) - 1]
+            lines = Path("knowledge", p["doc"] + ".md").read_text().splitlines()
+            passage = " ".join(" ".join(lines[p["first_line"] - 1 : p["last_line"]]).split())
+            if item["text"] != p["body"] or p["body"] not in passage:
+                return False
+        elif item["text"] != result["report"]["evidence"][key]:
+            return False
+    return True
+
+
+def selected_headings(result):
+    return [
+        result["sources"][int(key[1:]) - 1]["heading"]
+        for key in result["selected_ids"]
+        if key.startswith("K")
+    ]
+
+
+def compare_selection(db, source):
+    # Freeze the prompts. Score selections before
+    # required evidence is appended. A policy response is a selection miss.
+    print("Selection comparison", source, flush=True)
+    queries = list(csv.DictReader(Path(source).read_text().splitlines()))
+    for generate in [False, True]:
+        hits = correct = chosen = 0
+        misses = []
+        for case in queries:
+            result = answer(db, case["question"], *CASES[case["scope"]], generate)
+            if generate and result["method"] == "extractive":
+                raise SystemExit("Model unavailable during selection test")
+            selected = selected_headings(result)
+            matched = sum(h.startswith(case["heading_prefix"]) for h in selected)
+            correct += matched
+            chosen += len(selected)
+            hits += int(matched > 0)
+            if not matched:
+                misses.append(case["question"])
+        print(
+            "Qwen" if generate else "Direct extraction",
+            "expected passage selected:",
+            hits,
+            "/",
+            len(queries),
+            "target passages / selected passages:",
+            correct,
+            "/",
+            chosen,
+            "misses:",
+            misses,
+            flush=True,
+        )
+
+
 def evaluate(db):
     print(models.version(models.EMBED), models.version(models.CHAT), flush=True)
     queries = list(csv.DictReader(Path("incident-eval.csv").read_text().splitlines()))
     scores = []
     for case in queries:
         dag, run = CASES[case["scope"]]
-        question, heading = case["question"], case["required_heading"]
-        result = answer(db, question, dag, run)
-        text = " ".join([a["text"] for a in result["answer"]] + [result["notice"] or ""])
+        q, heading = case["question"], case["required_heading"]
+        result = answer(db, q, dag, run)
         hits = []
         if heading:
-            baseline, _ = retrieve(db, question, dag, False)
-            for passages in (baseline, result["sources"]):
+            for hybrid in (False, True):
+                passages, _ = retrieve(db, q, dag, hybrid)
                 hits.append(heading in [p["heading"] for p in passages])
-        ok = case["expected_text"].casefold() in text.casefold()
-        cited = [
-            result["sources"][int(a["id"][1:]) - 1]
-            for a in result["answer"]
-            if a["id"].startswith("K")
-        ]
-        supported = all(
-            a["text"]
-            == (
-                result["sources"][int(a["id"][1:]) - 1]["body"]
-                if a["id"].startswith("K")
-                else result["report"]["evidence"][a["id"]]
-            )
-            for a in result["answer"]
-        )
-        scores.append((hits, ok, supported, result["method"]))
+        valid = valid_answer(case, result)
+        supported = grounded(result)
+        scores.append((hits, valid, supported, result["method"]))
         print(
             case["id"],
             hits,
-            ok,
+            valid,
             supported,
             result["method"],
-            [p["heading"] for p in cited],
-            "" if ok else text[:450],
+            selected_headings(result),
+            "" if valid else result["answer"],
             flush=True,
         )
     tested = [h for h, _, _, _ in scores if h]
@@ -74,13 +160,16 @@ def evaluate(db):
         len(generated),
         "model calls:",
         sum(m == models.CHAT for _, m in generated),
+        flush=True,
     )
     if not scores or any(not ok for _, ok, _, _ in scores):
-        raise SystemExit("Expected answer text missing")
+        raise SystemExit("Answer type, required or prohibited fact failure")
     if not tested or any(not hybrid for _, hybrid in tested):
         raise SystemExit("Expected heading missing from hybrid top three")
     if any(not s or m == "extractive" for _, _, s, m in scores):
         raise SystemExit("Citation or model failure")
+    compare_selection(db, "tests/selection.csv")
+    compare_selection(db, "tests/holdout.csv")
 
 
 if __name__ == "__main__":

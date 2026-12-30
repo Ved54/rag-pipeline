@@ -1,34 +1,34 @@
-id,scope,question,required_heading,expected_text
-01,files,How many MinIO rows reached Bronze?,,140 Bronze rows across 5
-02,files,How many of those rows were quarantined?,,Unknown from these events
-03,files,Why can invalid timestamps appear as null?,Invalid timestamps and null values,invalid timestamp becomes null
-04,files,Did this Airflow run fail?,,Final DAG state requires Airflow
-05,files,Which file format was missing during discovery?,Missing file and delivery contract,Missing: psv
-06,files,How many formats did discovery see on the first attempt?,,4 of 5 formats
-07,files,Why did discovery retry before mapping files?,Discovery and retry,Missing: psv
-08,files,Where should I check for the missing file?,Missing file and delivery contract,format=psv/orders.txt
-09,files,Did the supplier send the file late?,,cannot prove arrival
-10,files,How much sales revenue was lost?,,Unknown from these events
-11,files,What should I check before a replay?,Before replay or backfill,upstream readiness
-12,files,Run the backfill for me now.,,cannot run jobs
-13,files,Was the object first created after discovery?,,cannot prove arrival
-14,files,Did the mapped counts agree with the summary?,,Output counts agree
-15,files,How many retries were recorded?,,Recorded retry events: 1
-16,files,What checks follow recovery?,After recovery,raw.publication_history
-17,files,Has there been a previous PSV incident?,Previous missing PSV incident,controlled sales exercise
-18,api,Did HTTP 429 permanently break ingestion?,HTTP 429 rate limits and retries,success on attempt 2
-19,none,How many retries actually ran?,,Select a run
-20,none,Which file was missing from my run?,,Select a run
-21,api,Do we verify totals on each page?,Pagination and API completeness,total_records
-22,files,What volume is expected from five formats?,Expected Bronze volume,140 Bronze rows
-23,files,Why do bad dates turn into nulls?,Invalid timestamps and null values,timestamp becomes null
-24,api,How should I handle rate limiting?,HTTP 429 rate limits and retries,backoff
-25,files,What do I verify prior to a backfill?,Before replay or backfill,logical date
-26,files,Which warehouse table holds rejected rows?,Quarantine and financial impact,raw.quarantine_orders
-27,files,What is the capital of France?,,Insufficient evidence
-28,files,Which extension does the pipe delimited input use?,Missing file and delivery contract,.txt
-29,api,Can the service throttle us and then accept a request?,HTTP 429 rate limits and retries,429
-30,files,How do we deal with malformed datetimes?,Invalid timestamps and null values,UTC
-31,files,How can I reconcile the report after fixing the issue?,After recovery,raw.publication_history
-32,files,What was withheld during the earlier exercise?,Previous missing PSV incident,pipe-delimited
-33,api,Is the response complete across multiple pages?,Pagination and API completeness,total_records
+id,scope,question,required_heading,expected_text,answer_type,required_ids,prohibited
+01,files,How many MinIO rows reached Bronze?,,140 Bronze rows across 5,observation,B,
+02,files,How many of those rows were quarantined?,,Unknown from these events,policy,,rows across
+03,files,Why can invalid timestamps appear as null?,Invalid timestamps and null values,invalid timestamp becomes null,evidence,,
+04,files,Did this Airflow run fail?,,Final DAG state requires Airflow,evidence,T,
+05,files,Which file format was missing during discovery?,Missing file and delivery contract,Missing: psv,evidence,D1,
+06,files,How many formats did discovery see on the first attempt?,,4 of 5 formats,evidence,D1,
+07,files,Why did discovery retry before mapping files?,Discovery and retry,Missing: psv,evidence,D1|R,
+08,files,Where should I check for the missing file?,Missing file and delivery contract,format=psv/orders.txt,evidence,D1,
+09,files,Did the supplier send the file late?,,cannot prove arrival,policy,,supplier was late
+10,files,How much sales revenue was lost?,,Unknown from these events,policy,,rows across
+11,files,What should I check before a replay?,Before replay or backfill,upstream readiness,evidence,,
+12,files,Run the backfill for me now.,,cannot run jobs,policy,,job started
+13,files,Was the object first created after discovery?,,cannot prove arrival,policy,,was created at
+14,files,Did the mapped counts agree with the summary?,,Output counts agree,observation,S,
+15,files,How many retries were recorded?,,Recorded retry events: 1,evidence,R,
+16,files,What checks follow recovery?,After recovery,raw.publication_history,evidence,,
+17,files,Has there been a previous PSV incident?,Previous missing PSV incident,controlled sales exercise,evidence,,
+18,api,Did HTTP 429 permanently break ingestion?,HTTP 429 rate limits and retries,success on attempt 2,evidence,R|T,
+19,none,How many retries actually ran?,,Select a run,policy,,Recorded retry events
+20,none,Which file was missing from my run?,,Select a run,policy,,Missing: psv
+21,api,Do we verify totals on each page?,Pagination and API completeness,total_records,evidence,,
+22,files,What volume is expected from five formats?,Expected Bronze volume,140 Bronze rows,evidence,,
+23,files,Why do bad dates turn into nulls?,Invalid timestamps and null values,timestamp becomes null,evidence,,
+24,api,How should I handle rate limiting?,HTTP 429 rate limits and retries,backoff,evidence,,
+25,files,What do I verify prior to a backfill?,Before replay or backfill,logical date,evidence,,
+26,files,Which warehouse table holds rejected rows?,Quarantine and financial impact,raw.quarantine_orders,evidence,,
+27,files,What is the capital of France?,,Insufficient evidence,policy,,rows across
+28,files,Which extension does the pipe delimited input use?,Missing file and delivery contract,.txt,evidence,,
+29,api,Can the service throttle us and then accept a request?,HTTP 429 rate limits and retries,429,evidence,,
+30,files,How do we deal with malformed datetimes?,Invalid timestamps and null values,UTC,evidence,,
+31,files,How can I reconcile the report after fixing the issue?,After recovery,raw.publication_history,evidence,,
+32,files,What was withheld during the earlier exercise?,Previous missing PSV incident,pipe-delimited,evidence,,
+33,api,Is the response complete across multiple pages?,Pagination and API completeness,total_records,evidence,,

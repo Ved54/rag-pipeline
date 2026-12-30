@@ -96,19 +96,25 @@ if st.session_state.result:
     asked, result = st.session_state.result
     report = result["report"]
     if report:
+        status = report["reconciliation"]
+        if report["warning"]:
+            st.warning(report["warning"])
         a, b, c = st.columns(3)
         a.metric("Recorded retries", report["retry_events"])
-        b.metric("Successful outputs", len(report["outputs"]))
-        c.metric(
-            "Bronze rows observed",
-            report["outputs"][0]["total"] if report["outputs"] else "Unknown",
+        b.metric(
+            "Distinct destinations",
+            status["destinations"] if status["destinations"] is not None else "Disputed",
         )
+        c.metric(
+            "Bronze rows observed", status["total"] if status["total"] is not None else "Unknown"
+        )
+        st.caption(f"{report['dag_id']} · {report['ds']} · {status['status'].replace('_', ' ')}")
     with st.container(border=True):
         st.subheader(asked)
-        if result["notice"]:
+        if result["notice"] and (not report or result["notice"] != report["warning"]):
             st.info(result["notice"])
         for item in result["answer"]:
-            st.write(f"`{item['id']}`  {item['text']}")
+            st.write(f"`{item['id']}`  **{item['kind']}**  {item['text']}")
         st.caption(f"{result['method']} · {result['retrieval']} retrieval")
     if any(p["stale"] for p in result["sources"]):
         st.warning("A refresh failed. Check the last published revision before acting.")

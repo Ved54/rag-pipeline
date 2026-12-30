@@ -1,0 +1,9 @@
+scope,question,heading_prefix
+api,Does the endpoint back off for a server error?,HTTP 429
+api,How is completeness verified across batches of results?,Pagination
+files,Where can an operator check quarantine reasons?,Quarantine
+files,What type conversion happens to order timestamps?,Invalid timestamps
+files,Which filenames are mandatory in the landing directory?,Missing file
+files,Does the mapper have to wait until every key exists?,Discovery and retry
+files,Which checks apply before reprocessing a partition?,Before replay
+files,How can we reconcile currency reports following a repair?,After recovery

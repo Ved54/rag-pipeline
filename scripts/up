@@ -6,6 +6,8 @@ mkdir -p local-events
 docker compose build api scheduler
 scripts/models
 docker compose run --rm --no-deps -T check python -c 'from pipelineiq.models import version,EMBED,CHAT;print(version(EMBED),version(CHAT))'
+docker compose up -d --wait --wait-timeout 120 db
+docker compose exec -T db psql -X -U postgres -d pipelineiq -v ON_ERROR_STOP=1 < sql/02-reliability.sql
 docker compose up -d --wait --wait-timeout 240
 scripts/refresh
 echo "Open http://localhost:8501"

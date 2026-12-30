@@ -22,7 +22,14 @@ done
 for attempt in $(seq 1 120); do
     states=$(query "SELECT string_agg(state,',' ORDER BY dag_id) FROM dag_run WHERE run_id='$id'")
     case "$states" in
-        success,success) echo "Both refreshes succeeded."; exit 0;;
+        success,success)
+            echo "Both DAGs succeeded. Latest ingestion audits and unresolved run warnings follow."
+            docker compose exec -T db psql -X -U postgres -d pipelineiq -v ON_ERROR_STOP=1 -c "
+              SELECT DISTINCT ON (pipeline) pipeline,status,counters FROM audit.ingestions
+              ORDER BY pipeline,id DESC;
+              SELECT dag_id,run_id,status FROM ops.reconciliation
+              WHERE status NOT IN ('observed','reconciled') ORDER BY 1,2;"
+            exit 0;;
         *failed*) echo "Refresh failed. Inspect run $id in Airflow." >&2; exit 1;;
     esac
     sleep 3

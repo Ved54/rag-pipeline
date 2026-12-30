@@ -18,7 +18,7 @@ The sales project also exports task events and publishes its warehouse. Pipeline
 | Knowledge pipeline | Versioned sections, cached local embeddings and atomic pgvector publication | Single-section change, partial embedding result, rollback, retirement |
 | Answer service | Read-only SQL, English full-text search and exact cosine search with reciprocal rank fusion | Actual permission check, model outage and invalid citation tests |
 | User interface | Select a run or search guidance, inspect citations, timeline and audits | Streamlit interaction test against live FastAPI |
-| Evaluation | 33 question cases, including six additional paraphrases | [Measured results](docs/VERIFICATION.md) |
+| Evaluation | 33 answer cases, separate passage selection comparisons and adversarial drills | [Measured results](docs/VERIFICATION.md) |
 
 ## Scope decisions
 

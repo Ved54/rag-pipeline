@@ -6,7 +6,9 @@ A local incident assistant for [the Airflow sales pipeline](https://github.com/V
 
 > Why did discovery retry and how many rows reached Bronze?
 
-On the included recording, discovery saw four of five formats. The missing key was `s3://sales-landing/dt=2025-06-01/format=psv/orders.txt`. After one recorded retry, discovery saw all five. Five successful outputs contained **140 rows**. The ingestion summary agrees. Nothing in the listing proves the supplier was late.
+On the included recording, discovery saw four of five formats. The missing key was `s3://sales-landing/dt=2025-06-01/format=psv/orders.txt`. After one recorded retry, discovery saw all five. Five successful output events reported **140 rows**. The ingestion summary agrees. Nothing in the listing proves the supplier was late.
+
+[Review handoff and test evidence](docs/VERIFICATION.md) · [Operator walkthrough](docs/WALKTHROUGH.md)
 
 ## Run locally
 
@@ -16,7 +18,7 @@ Use Docker Desktop with Compose v2, a POSIX shell and OpenSSL. The project was t
 ./scripts/up
 ```
 
-This generates private local credentials once in `.env`, builds the app and scheduler, checks model digests, initializes fresh PostgreSQL volumes, waits for services and runs both DAGs through Airflow. The first run can take several minutes. Keep the generated file with the volumes. Never commit it.
+The script also applies [the reliability upgrade](sql/02-reliability.sql) to an existing database before starting the application. It generates private local credentials once in `.env`, builds the app and scheduler, checks model digests, initializes fresh PostgreSQL volumes, waits for services and runs both DAGs through Airflow. The first run can take several minutes. Keep the generated file with the volumes. Never commit it.
 
 1. Open [Incident desk](http://localhost:8501). Select the **2025-06-01** MinIO run and click **Investigate**. Expand the timeline and inspect both discoveries and the five mapped outputs.
 2. Ask “What should I check before a replay?” Expand the cited sections. Try “Did the supplier send the file late?” to see the evidence boundary.
@@ -34,8 +36,24 @@ This generates private local credentials once in `.env`, builds the app and sche
 ```sh
 ./scripts/refresh   # Trigger both DAGs and wait for success
 ./scripts/test      # With the stack running and original runbooks in place
+./scripts/verify-archive  # Re-read every retained snapshot and durable reference
 ./scripts/stop      # Stop this project and preserve data and models
+./scripts/review-test  # Disposable end-to-end review using the stopped model cache
 ```
+
+## When a total is trustworthy
+
+The API returns a reconciliation status, an optional total and the event timeline. The UI uses that same decision before displaying a metric. A successful Airflow run can contain partial ingestion audits. Check the refresh output for both.
+
+| Status | Visible result |
+| --- | --- |
+| `reconciled` | Current output events match the successful summary |
+| `observed` | Complete observed outputs, no current summary to cross-check |
+| `disputed` | Conflicting versions of a current attempt. Withhold the total until a later attempt resolves it |
+| `duplicate_destination` | More than one current task reports the same source or URI. Withhold the total |
+| `summary_mismatch`, `invalid_counters`, `incomplete`, `unknown` | Suppress the total and display the discrepancy or missing evidence |
+
+If the requested DAG or ISO date conflicts with the selection, the response asks the operator to change scope. For observed row questions, missing evidence produces an unknown result. Comparisons label contract expectations separately. The figures describe exported observations. Verifying physical Parquet objects requires an independent check in the sales stack.
 
 ## Follow the data
 
@@ -60,8 +78,8 @@ flowchart LR
 ```
 
 - [Airflow DAGs](dags/incident_pipelines.py) pass manifest keys through XCom. `sync_sales_runs` runs every 15 minutes. `index_knowledge` runs every six hours. Both also accept manual runs.
-- [Event ingestion](pipelineiq/events.py) validates allowed metrics and paths, preserves retries, skips known content and quarantines conflicting identities. [SQL](sql/01-init.sql) compares sets and uses the latest outcome per mapped task. Replaying a run never adds its old output to the new one.
-- [Knowledge ingestion](pipelineiq/knowledge.py) separates source revision, processor version and model digest. Changed sections generate new embeddings. A transaction switches the active version only after complete publication. Explicit retirement preserves history.
+- [Event ingestion](pipelineiq/events.py) validates allowed metrics and paths, preserves retries, skips known content and quarantines conflicting identities. [SQL](sql/01-init.sql) compares sets and uses the latest outcome per mapped task. The [reconciliation views](sql/02-reliability.sql) exclude ambiguous destinations and keep earlier attempts out of current totals.
+- [Knowledge ingestion](pipelineiq/knowledge.py) separates source revision, processor version and model digest. Changed sections generate new embeddings. A transaction switches the active version only after complete publication. Explicit retirement preserves history and needs no running encoder. Failed higher revisions leave a warning even after an older manifest is replayed.
 - [Retrieval](pipelineiq/retrieval.py) fuses PostgreSQL full-text and exact cosine ranks, scoped to the selected DAG and active documents. SQL supplies measured facts. Qwen generates an ordered list of evidence IDs. The API validates the IDs, attaches required facts and renders the original text. This is extractive RAG. Unsupported questions can receive a limitation notice. Model outages fall back to direct evidence.
 - [Test results](docs/VERIFICATION.md) cover the live containers, regression tests and a comparison with lexical retrieval. [Walkthrough](docs/WALKTHROUGH.md) includes SQL, source integration and failure exercises.
 

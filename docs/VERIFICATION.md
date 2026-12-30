@@ -1,38 +1,56 @@
-# Local verification record
+# PipelineIQ re-review handoff
 
-Reproduce with `./scripts/up` and `./scripts/test` against the supplied documents and examples. Keep Ollama running for the live tests. The evaluation script exits nonzero on an expected-answer miss, missing hybrid heading, invalid citation or unintended generation fallback. The test suite intentionally records a partial snapshot audit for a malformed test file. It never replaces an active runbook with test content outside a rollback transaction.
+This revision addresses the eight findings against commit `efe5eda`. The project is a local incident investigation tool for two sales ingestion DAGs. Counts are statements from exported task events. It does not inspect Bronze objects, establish final Airflow state or query warehouse financials.
 
-## Results
+## Reproduce the checks
 
-| Check | Observed |
+With Docker Desktop running, use a shell in the repository root. The first two commands populate the local model cache and stop the normal project. Skip them if the `pipelineiq_models` volume already exists and the stack is stopped.
+
+```sh
+./scripts/up
+./scripts/stop
+./scripts/review-test
+```
+
+[The review script](../scripts/review-test) starts a separate Compose project with fresh DB, object, configuration and log volumes. It reuses the stopped model cache, binds the code read-only, substitutes a temporary event mirror and removes host port mappings. Use Compose with `!reset` support. The localhost link printed by the underlying startup script applies to normal startup. The review stack communicates inside its network.
+
+The script deliberately stops its own model service, modifies one disposable snapshot, and retires the disposable copy of the replay guide. The ordinary [test script](../scripts/test) contains no such drills. The exit trap tears down the review project. The test for quarantine intentionally creates partial ingestion audits. Do not interpret successful DAG execution as a guarantee that every input was accepted.
+
+## Findings and regression evidence
+
+| Finding | Change | Check |
+| --- | --- | --- |
+| 1. Conflicting measurements | [Ingestion](../pipelineiq/events.py) commits all new variants for a run together under one transaction lock. First-seen bytes remain inspectable. Alternative keys and payloads enter `ops.disputes`. The latest disputed attempt blocks the total. | All six 62/620 run IDs returned `disputed`. Separate batches in both orders, simultaneous writers, late correct CSV after 333, exact replay and resolution by attempt three were exercised. |
+| 2. Duplicate destinations | [SQL reconciliation](../sql/02-reliability.sql) compares unique sources and URIs after selecting current attempts. The [API](../pipelineiq/retrieval.py) and [dashboard](../pipelineiq/ui.py) use the same nullable total. | Duplicate CSV under a different map index with and without a summary, a changed row count, a mismatched summary and a newer failure all suppressed the total. Streamlit displayed warnings with generation enabled and disabled. Duplicate and mismatch checks also ran offline. |
+| 3. Missing or mismatched evidence | Resolve explicit DAG and ISO-date conflicts before answering. Use observed output for counts, and label comparisons as observed versus expected. | Discovery alone and HTTP 429 alone gave unknown, with no normal volume substituted. An API question on MinIO and a different date returned a scope notice with no unrelated report. Checked both generation settings. |
+| 4. Stale and withdrawn guidance | [Knowledge requests](../pipelineiq/knowledge.py) retain the highest revision and failure independently of publication. A withdrawal is processed before encoder work. Retrieval excludes pending withdrawals. | An empty embedding batch left v1 stale. Old v1 replay preserved the warning. Retrying v2 embedded one section and reused one. With Ollama stopped, v3 retired the guide with zero embeddings. Old v2 replay failed to resurrect it. Keyword and restored hybrid search excluded it. |
+| 5. False-positive audit test | [The quarantine assertion](../tests/test_ingestion.py) checks the exact source, reason, batch ID, counters and status twice. | Suppressing the rejection write caused the targeted assertion to fail both with zero historical rejects and with two. The drill treats only that expected failure as success. |
+| 6. Impossible counters | Each null metric is independently bounded by its corresponding total. Overlap is allowed. The SQL upgrade also withholds old inconsistent observations. | File, API and summary tests cover negative values, booleans, fractions, overflow, excess nulls, overlapping nulls and an invalid legacy record. |
+| 7. Evaluation blind spots | [The evaluator](../pipelineiq/evaluate.py) checks expected response types, required IDs, prohibited phrases, totals derived independently from JSON, and cited section text. It measures selected evidence separately from forced evidence. | A correct fragment with an added 620-row claim fails. Missing-output tests require unknown. Selection results below include misses. |
+| 8. Snapshot integrity | [Archive verification](../pipelineiq/integrity.py) rereads retained objects plus durable SQL references. Normal sync skips already ingested keys. | Replacing accepted bytes caused the integrity check to identify the exact damaged key while SQL retained 62. After restoration, the final check covered 107 keys with zero failures. |
+
+The [adversarial test harness](../tests/review_drill.py) exercises the running services. The [regression tests](../tests/test_reliability.py) add isolated transactional checks. On the deliberate conflict refresh, Airflow succeeded with a partial sync audit. It inserted 46 primary events, recorded six conflicts and skipped 11 unchanged events. The refresh summary listed all 12 affected runs.
+
+## What the numbers measure
+
+| Test | Result |
 | --- | --- |
-| Automated tests | 45 passed, no skips |
-| Package integrity | Both Python environments passed pip check |
-| Airflow | Both scheduled runs and both manually triggered runs succeeded. Zero DAG import errors |
-| Development cases 01–27 | 27 of 27 expected answer fragments present |
-| Additional paraphrases 28–33 | 6 of 6 expected answer fragments present |
-| PostgreSQL full-text baseline | Expected section in the first three for 18 of 20 document questions |
-| Full-text plus pgvector | Expected section in the first three for 20 of 20 document questions |
-| Evidence integrity | 25 of 25 model-assisted responses consisted of resolvable evidence. Eight other requests took the policy path |
-| Streamlit | Submitted a question through the live API, checked metrics and switched to unscoped search |
-| Read-only access | The reader role was denied a DELETE even with transaction read-only mode disabled |
+| Airflow metadata | Two scheduled and two manual runs succeeded with zero import errors |
+| Unmodified traces | Five MinIO destinations reconciled at 140, one API destination observed at 62 |
+| Pytest | 85 passed, no skips |
+| Package compatibility | Both Python environments passed pip check |
+| [Visible regression questions](../incident-eval.csv) | 33/33 matched the specified checks |
+| Evidence resolution | 25/25 model-assisted answers had source matches. Eight requests followed policy rules |
+| Retrieval on 20 heading-labelled questions | Keyword 18/20 and hybrid 20/20 at rank three |
+| [Reviewer questions](../tests/selection.csv) | Direct extraction 12/12, Qwen 12/12 selected the target heading |
+| [Additional holdout questions](../tests/holdout.csv) | Direct extraction 8/8, Qwen 7/8 selected the target heading |
 
-The [question set](../incident-eval.csv) is small, synthetic and visible during development. The evaluator checks for an expected substring in each visible response, matching section headings in retrieval results and exact equality of rendered evidence to its source. These checks do not score prose quality, exclude irrelevant additional passages or establish a general accuracy rate.
+For the last two rows, a hit requires the target heading among selected IDs **before** the application appends mandatory evidence. The baseline takes the first three eligible choices without calling Qwen. Both paths use the same routing and hybrid retrieval. On the first review comparison both methods scored 10/12. Instructions about preparing to clear tasks were mistaken for a request to execute them, and a page total was mistaken for an observed volume. The 12-question results reflect routing changes after inspecting those misses.
 
-The first 27-case run passed 24 answer checks. Three misses involved the exact landing key, post-recovery checks and the earlier incident. The assistant now derives the key from the run partition and uses separate evidence choices for guidance and history. Six additional questions probe paraphrases. Keyword retrieval missed the expected sections for cases 29 and 30, about throttling and malformed datetimes. Hybrid retrieval found both. These are useful examples for inspecting the retrieval code.
+On the additional eight prompts, Qwen missed “Where can an operator check quarantine reasons?” Direct extraction included the appropriate passage. This small comparison gives no evidence that Qwen improves coverage. A hit can still include extraneous passages. The answer evaluator recognizes common numerical claims and checks selected facts, with no guarantee of semantic correctness for arbitrary questions.
 
-## Environment and reproducibility
+## Upgrade and limits
 
-- Docker Desktop on Apple Silicon with approximately 8 GB assigned to Docker. CPU-only local inference.
-- A clean copy used a separate Compose project, new credentials, fresh PostgreSQL, MinIO and Airflow state, cached image layers and an existing model volume. The initial setup downloaded the images and models.
-- The database image contains PostgreSQL 16 and pgvector. The scheduler uses Airflow 3.4.1. [Compose](../compose.yaml) and both Dockerfiles pin the base images.
-- MiniLM emits 384-dimensional vectors. Qwen 2.5 1.5B selects evidence with temperature zero. [Model pins](../pipelineiq/models.py) include full artifact digests.
-- [Application dependencies](../requirements.txt) are locked for Python 3.11 on Linux ARM64. The Airflow image specifies direct package versions. Other platforms have not been exercised.
+The review ran locally on Apple Silicon, Docker Compose v2.40.3, PostgreSQL 16 with pgvector, Airflow 3.4.1 and the [pinned MiniLM and Qwen models](../pipelineiq/models.py). It reused downloaded models and cached image layers. An additional disposable database initialized from the original schema accepted the additive upgrade. Existing project volumes receive the SQL upgrade on the next normal `./scripts/up`. Re-present any historical conflicting exports no longer in the local mirror to reconstruct disputes.
 
-## Failure and replay drills
-
-1. **Duplicate delivery.** Loaded the nine recorded events twice. The second pass reported all nine unchanged. The included API fixture contributes two independent observations.
-2. **Integration boundary.** An isolated MinIO service received the nine event payloads labeled with a separate run ID. The import script read them through the sales project's Python image and MinIO adapter. Airflow loaded all 20 events including both fixtures and left all 20 unchanged on the next run. The API listed three distinct runs, including two with the same logical date. The original sales stack and databases stayed stopped.
-3. **Incomplete discovery.** Tested first-discovery evidence alone. It identifies the missing PSV format and leaves row counts unknown. Reversing event delivery still reconstructs the two attempts. A superseding failed mapped attempt invalidates its earlier output and exposes the summary mismatch.
-4. **Incremental refresh.** The initial publication embedded ten sections across five documents. An unchanged refresh made zero new document embeddings. In the disposable stack, a changed replay section and an injected empty embedding batch left revision 1 active with a stale flag. Restoring the encoder published revision 2 with one new embedding and one reused section. A repeat embedded zero.
-5. **Degraded operation.** Simulated unavailable model endpoints and an invalid citation. Verified keyword retrieval and direct evidence fallback. Checked retired guidance, malformed documents and corrupt snapshots.
+The importer remains an explicit, read-only bridge to the sales project's exported JSON. This review used synthetic traces and controlled conflicting variants. It did not connect to the owner's live sales system. Scope detection uses a limited English vocabulary and ISO dates. The archive scan cannot detect deletion of an unreferenced key. These checks support a local portfolio demonstration.

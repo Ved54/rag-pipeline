@@ -39,8 +39,7 @@ def test_replay_and_out_of_order(db):
             item = e | {"run_id": "test_replay"}
             assert events.insert(cur, item, str(i)) == "inserted"
             assert events.insert(cur, item, str(i)) == "unchanged"
-            assert events.insert(cur, item, "different") == "rejected"
-        assert events.insert(cur, item | {"ds": "2025-08-04"}, "k") == "rejected"
+        assert events.insert(cur, item | {"ds": "2025-08-04", "attempt": 3}, "k") == "rejected"
         f = facts(db, events.FILES, "test_replay")
         assert [d["missing"] for d in f["discoveries"]] == [["psv"], []]
         assert len(f["timeline"]) == 9 and f["outputs"][0]["total"] == 140
@@ -53,7 +52,9 @@ def test_replay_and_out_of_order(db):
         }
         assert events.insert(cur, failure, "failed") == "inserted"
         f = facts(db, events.FILES, "test_replay")
-        assert f["outputs"][0]["total"] == 112
+        assert sum(item["rows"] for item in f["outputs"]) == 112
+        assert f["outputs"][0]["total"] is None
+        assert "B" not in f["evidence"]
         assert "do not reconcile" in f["evidence"]["S"]
 
 
@@ -195,11 +196,38 @@ def test_invalid_snapshot_quarantine(tmp_path, monkeypatch, db):
     root.mkdir()
     (root / "good.json").write_text(good)
     (root / "broken.json").write_text("bad")
-    key = events.snapshot()
-    assert len(storage.get(storage.client(), key)) == 2
-    assert (
-        rows(db, "SELECT count(*) AS n FROM audit.rejects WHERE reason='invalid_event_file'")[0][
-            "n"
+    for _ in range(2):
+        key, batch = events.snapshot(with_batch=True)
+        assert len(storage.get(storage.client(), key)) == 2
+        assert rows(
+            db, "SELECT source,reason FROM audit.rejects WHERE ingestion_id=%s", (batch,)
+        ) == [{"source": "fixtures/file-1", "reason": "invalid_event_file"}], (
+            "batch rejection missing"
+        )
+        assert rows(db, "SELECT status,counters FROM audit.ingestions WHERE id=%s", (batch,)) == [
+            {"status": "partial", "counters": {"files": 2, "objects": 2, "rejected": 1}}
         ]
-        > 0
-    )
+
+
+API_SUCCESS = json.loads(Path("fixtures/api-retry.json").read_text())[1]
+
+
+@pytest.mark.parametrize("event", [API_SUCCESS, TRACE[3], TRACE[-1]])
+@pytest.mark.parametrize("value", [-1, True, 2**31, 1.25])
+def test_counter_bounds(event, value):
+    for key, old in event["metrics"].items():
+        if type(old) is int:
+            with pytest.raises(ValueError):
+                events.validate(event | {"metrics": event["metrics"] | {key: value}})
+
+
+@pytest.mark.parametrize("event", [API_SUCCESS, TRACE[3], TRACE[-1]])
+def test_null_counts(event):
+    summary = event["task_id"] == "summarize_ingestion"
+    total = "total_rows" if summary else "row_count"
+    counters = [k for k in event["metrics"] if "null_" in k]
+    metrics = event["metrics"] | {total: 1} | dict.fromkeys(counters, 1)
+    assert events.validate(event | {"metrics": metrics})
+    for key in counters:
+        with pytest.raises(ValueError):
+            events.validate(event | {"metrics": metrics | {key: 4000}})

@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections import defaultdict
 from contextlib import closing
 from datetime import date, datetime
 from pathlib import Path
@@ -92,10 +93,15 @@ def validate(e):
             require(set(m) == required)
             require(m["output_uri"] == f"s3://sales-bronze/dt={ds}/source={source}/data.parquet")
         require(all(type(m[k]) is int and 0 <= m[k] < 2**31 for k in counts))
+        summary = task == "summarize_ingestion"
+        limit = m["total_rows" if summary else "row_count"]
+        prefix = "total_" if summary else ""
+        for field in ("null_order_ids", "null_timestamps"):
+            require(m[prefix + field] <= limit)
     return e
 
 
-def snapshot():
+def snapshot(*, with_batch=False):
     s3 = client()
     keys = set()
     with audit("events.snapshot") as (cur, batch, stats):
@@ -119,7 +125,8 @@ def snapshot():
         stats["objects"] = len(keys)
         if not keys:
             raise ValueError("No valid events")
-        return put(s3, "event-manifests", sorted(keys))
+        manifest = put(s3, "event-manifests", sorted(keys))
+        return (manifest, batch) if with_batch else manifest
 
 
 def insert(cur, event, key):
@@ -130,22 +137,33 @@ def insert(cur, event, key):
         (e["dag_id"], e["run_id"]),
     )
     row = cur.fetchone()
-    if row and row[0] != e["ds"]:
-        return "rejected"
-    values = [e[c] for c in COLUMNS[:-1]] + [Json(e["metrics"]), key]
-    cur.execute(
-        """INSERT INTO ops.events VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                   ON CONFLICT DO NOTHING""",
-        values,
-    )
-    if cur.rowcount:
-        return "inserted"
+    if not row or row[0] == e["ds"]:
+        values = [e[c] for c in COLUMNS[:-1]] + [Json(e["metrics"]), key]
+        cur.execute(
+            """INSERT INTO ops.events VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                       ON CONFLICT DO NOTHING""",
+            values,
+        )
+        if cur.rowcount:
+            return "inserted"
+    # Even an alternate date can be a second claim about the same identity.
     cur.execute(
         """SELECT object_key FROM ops.events WHERE dag_id=%s AND run_id=%s
                    AND task_id=%s AND map_index=%s AND attempt=%s AND state=%s""",
         [e[c] for c in ("dag_id", "run_id", "task_id", "map_index", "attempt", "state")],
     )
-    return "unchanged" if cur.fetchone()[0] == key else "rejected"
+    existing = cur.fetchone()
+    if existing is None:
+        return "rejected"
+    original = existing[0]
+    if original == key:
+        return "unchanged"
+    cur.execute(
+        """INSERT INTO ops.disputes(original_key,competing_key,payload)
+                   VALUES (%s,%s,%s) ON CONFLICT DO NOTHING""",
+        (original, key, Json(e)),
+    )
+    return "disputed" if cur.rowcount else "unchanged"
 
 
 def sync(manifest):
@@ -154,16 +172,33 @@ def sync(manifest):
         keys = get(s3, manifest)
         # A content key uniquely identifies a validated payload. Skip the
         # object read and insertion when that exact event is already durable.
-        log.execute("SELECT object_key FROM ops.events WHERE object_key=ANY(%s)", (keys,))
+        log.execute(
+            """SELECT object_key FROM ops.events WHERE object_key=ANY(%s)
+                       UNION SELECT competing_key FROM ops.disputes WHERE competing_key=ANY(%s)""",
+            (keys, keys),
+        )
         known = {row[0] for row in log}
         stats["unchanged"] = len(known)
-        for key in keys:
-            if key in known:
-                continue
-            event = get(s3, key)
+        # Validate before publication. All variants for a run become visible
+        # in one commit, even if another sync is racing this one.
+        groups = defaultdict(list)
+        for key in sorted(set(keys) - known):
+            event = validate(get(s3, key))
+            groups[event["dag_id"], event["run_id"]].append((event, key))
+        for items in groups.values():
             with db, db.cursor() as cur:
-                result = insert(cur, event, key)
-            stats[result] += 1
-            if result == "rejected":
-                reject(log, batch, key, "conflicting_identity")
+                for event, key in items:
+                    result = insert(cur, event, key)
+                    if result in {"disputed", "rejected"}:
+                        reject(
+                            cur,
+                            batch,
+                            key,
+                            "conflicting_identity"
+                            if result == "disputed"
+                            else "partition_mismatch",
+                        )
+                        stats["rejected"] += 1
+                    else:
+                        stats[result] += 1
         return dict(stats)

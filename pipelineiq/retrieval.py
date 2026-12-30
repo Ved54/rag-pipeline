@@ -6,7 +6,7 @@ import requests
 from psycopg2.extras import RealDictCursor
 
 from pipelineiq import models
-from pipelineiq.events import FILES, landing_uri
+from pipelineiq.events import API, FILES, landing_uri
 
 UNAVAILABLE = (ValueError, RuntimeError, KeyError, TypeError, requests.RequestException)
 
@@ -25,12 +25,24 @@ def runs(db):
     )
 
 
+WARNINGS = {
+    "invalid_counters": "A null counter exceeds its reported row count. Total withheld.",
+    "disputed": "Conflicting reports for the same attempt. Total withheld until a later attempt resolves the dispute.",
+    "duplicate_destination": "Duplicate source or Bronze destination across mapped tasks. Total withheld.",
+    "summary_mismatch": "Output counts do not reconcile with the summary. Total withheld.",
+    "unknown": "Unknown Bronze row count. No successful current output was recorded.",
+    "incomplete": "Incomplete delivery. Only some outputs were observed. Total withheld.",
+}
+
+
 def facts(db, dag, run):
     args = (dag, run)
     events = rows(
         db,
-        """SELECT ds,event_time,task_id,map_index,attempt,state,metrics,object_key
-                         FROM ops.events WHERE dag_id=%s AND run_id=%s
+        """SELECT ds,event_time,task_id,map_index,attempt,state,metrics,object_key,disputed,
+                         ARRAY(SELECT competing_key FROM ops.disputes
+                               WHERE original_key=object_key ORDER BY competing_key) AS alternatives
+                         FROM ops.observations WHERE dag_id=%s AND run_id=%s
                          ORDER BY event_time,attempt,task_id,map_index,state""",
         args,
     )
@@ -42,19 +54,20 @@ def facts(db, dag, run):
                               WHERE dag_id=%s AND run_id=%s ORDER BY attempt""",
         args,
     )
+    check = rows(
+        db,
+        "SELECT status,total,summary_rows,destinations FROM ops.reconciliation WHERE dag_id=%s AND run_id=%s",
+        args,
+    )[0]
     outputs = rows(
         db,
-        """SELECT source,rows,uri,sum(rows) OVER () AS total FROM ops.run_outputs
-                         WHERE dag_id=%s AND run_id=%s ORDER BY source""",
+        """SELECT source,rows,uri,r.total FROM ops.run_outputs
+                    JOIN ops.reconciliation r USING(dag_id,run_id)
+                    WHERE dag_id=%s AND run_id=%s ORDER BY source""",
         args,
     )
-    summary = rows(
-        db,
-        """SELECT metrics FROM ops.events WHERE dag_id=%s AND run_id=%s
-                          AND task_id='summarize_ingestion' AND state='success'
-                          ORDER BY attempt DESC LIMIT 1""",
-        args,
-    )
+    warning = WARNINGS.get(check["status"])
+    scope = f"{dag} on {events[0]['ds']}"
     retries = [e for e in events if e["state"] == "retry"]
     texts = {}
     for item in observations:
@@ -79,21 +92,15 @@ def facts(db, dag, run):
             texts["R"] += " HTTP " + ", ".join(codes) + "."
     else:
         texts["R"] = "No retry event was recorded. Unobserved attempts are unknown."
-    if outputs:
+    if check["total"] is not None:
         texts["B"] = (
-            f"{outputs[0]['total']} Bronze rows across {len(outputs)} "
+            f"{scope} recorded {check['total']} Bronze rows across {len(outputs)} "
             f"successful {'MinIO' if dag == FILES else 'API'} outputs."
         )
-    if summary:
-        m = summary[0]["metrics"]
-        same = (
-            outputs
-            and m["total_rows"] == outputs[0]["total"]
-            and m["files_processed"] == len(outputs) == len({r["source"] for r in outputs})
-        )
-        texts["S"] = f"Summary recorded {m['total_rows']} rows. " + (
-            "Output counts agree." if same else "Output counts do not reconcile."
-        )
+    if check["status"] == "reconciled":
+        texts["S"] = f"Summary recorded {check['summary_rows']} rows. Output counts agree."
+    elif warning:
+        texts["S"] = warning
     texts["T"] = (
         f"Last observed task event: {events[-1]['task_id']} "
         f"{events[-1]['state']} on attempt {events[-1]['attempt']}. "
@@ -105,6 +112,8 @@ def facts(db, dag, run):
         "ds": events[0]["ds"],
         "discoveries": observations,
         "outputs": outputs,
+        "reconciliation": check,
+        "warning": warning,
         "retry_events": len(retries),
         "timeline": events,
         "evidence": texts,
@@ -133,7 +142,10 @@ def retrieve(db, question, dag=None, hybrid=True):
                  CASE WHEN c.model=%s THEN 1-(e.embedding <=> %s::vector) END AS similarity
           FROM knowledge.versions v JOIN knowledge.chunks c ON c.version_id=v.id
           JOIN knowledge.embeddings e ON (e.model,e.hash)=(c.model,c.hash)
-          WHERE v.active AND NOT v.retired AND (v.dag_id='*' OR v.dag_id=%s OR %s IS NULL)
+          WHERE v.active AND NOT v.retired
+          AND NOT EXISTS (SELECT FROM knowledge.requests r WHERE r.doc=v.doc
+                          AND r.pending AND r.withdrawal)
+          AND (v.dag_id='*' OR v.dag_id=%s OR %s IS NULL)
         ), ranked AS (
           SELECT *,CASE WHEN lexical>0 THEN 1.0/(10+rank() OVER(ORDER BY lexical DESC)) ELSE 0 END
             + CASE WHEN similarity>=0.24 THEN 1.0/(10+rank() OVER(ORDER BY similarity DESC NULLS LAST))
@@ -155,11 +167,17 @@ def retrieve(db, question, dag=None, hybrid=True):
 
 def guard(question, report):
     q = question.lower()
-    if re.search(
-        r"\b(run|execute|start|trigger|launch|perform|do|clear|delete|send|drop|restart)\s+"
-        r"(?:the |a |my |this |it |an )?(?:dag|pipeline|task|backfill|it|replay|email|table|database|run)",
-        q,
-    ) or re.match(r"^(please )?(replay|backfill|rerun)\b", q):
+    asking_for_steps = re.search(
+        r"^(how (do|should|can|would) (i|we)|what (should|do) (i|we)|what to)\b", q
+    )
+    if not asking_for_steps and (
+        re.search(
+            r"\b(run|execute|start|trigger|launch|perform|do|clear|delete|send|drop|restart)\s+"
+            r"(?:the |a |my |this |it |an )?(?:dag|pipeline|task|backfill|it|replay|email|table|database|run)",
+            q,
+        )
+        or re.match(r"^(please )?(replay|backfill|rerun)\b", q)
+    ):
         return "Read-only assistant. I cannot run jobs or change data."
     if re.search(r"revenue|money|financial|how many.*(quarantin|reject)|lost sales", q):
         return "Unknown from these events. Check warehouse reconciliation and Gold for that date."
@@ -170,6 +188,29 @@ def guard(question, report):
     ):
         return "Select a run for observed counts, missing files or outcomes."
     return None
+
+
+def wrong_scope(question, dag, report):
+    q = question.casefold()
+    if dag and (
+        (dag == FILES and re.search(r"\bapi\b|ingest_api_orders", q))
+        or (dag == API and re.search(r"\bminio\b|ingest_minio_files|\bpsv\b", q))
+    ):
+        return True
+    return report and any(day != str(report["ds"]) for day in re.findall(r"\d{4}-\d{2}-\d{2}", q))
+
+
+def row_intent(q):
+    rows_requested = bool(re.search(r"\b(rows?|records?|volume|totals?|counts?)\b", q))
+    expectation = bool(re.search(r"expect|should|normally|usual|contract", q))
+    actual = bool(re.search(r"actual|observed|landed|written|reached|processed|this run|my run", q))
+    quantitative = bool(re.search(r"how many|how much|number of|count|volume|total|sum", q))
+    measured = rows_requested and (quantitative or actual) and (actual or not expectation)
+    if re.search(r"how many (?:actually )?(?:landed|arrived|were written|reached)", q):
+        measured = True
+    if not actual and re.search(r"pagination|\bpages?\b|which table", q):
+        measured = False
+    return measured, rows_requested and expectation
 
 
 def answer(db, question, dag=None, run=None, generate=True):
@@ -183,28 +224,79 @@ def answer(db, question, dag=None, run=None, generate=True):
         "answer": [],
         "notice": limit,
     }
+    base.update(selected_ids=[], required_ids=[], answer_type="policy")
+    if wrong_scope(question, dag, report):
+        base.update(
+            report=None,
+            notice="Scope mismatch. Select the requested DAG and logical date.",
+            answer_type="scope_mismatch",
+        )
+        return base
     if limit:
         return base
+    q = question.casefold()
+    measured, expected = row_intent(q)
+    if measured and not report:
+        base.update(notice="Select a run for observed row counts.", answer_type="unknown")
+        return base
+    if report and report["warning"]:
+        base["notice"] = report["warning"]
+        if measured or report["reconciliation"]["status"] in {"disputed", "duplicate_destination"}:
+            base["answer_type"] = "unknown"
+            return base
     passages, mode = retrieve(db, question, dag)
+    # A contract is guidance. Keep it out of purely observational answers.
+    if measured and not expected:
+        passages = [
+            p
+            for p in passages
+            if p["heading"] not in {"Expected Bronze volume", "Pagination and API completeness"}
+        ]
+    if measured and expected:
+        heading = "Expected Bronze volume" if dag == FILES else "Pagination and API completeness"
+        if not any(p["heading"] == heading for p in passages):
+            more, _ = retrieve(db, heading, dag)
+            passages.extend(p for p in more if p["heading"] == heading)
     base.update(sources=passages, retrieval=mode)
     choices = dict(report["evidence"]) if report else {}
-    q = question.lower()
     history = re.search(
         r"previous|historical|earlier|prior incident|happened before|in the past", q
     )
-    guidance = re.search(
-        r"replay|backfill|after recovery|follow recovery|runbook|guide|procedure|"
-        r"should|expected|how to|verify|invalid|timestamp|warehouse|pagination",
+    # Offer run facts only for operational questions. Procedural questions
+    # have their own evidence pool even when the sidebar has a selected run.
+    incident = measured or re.search(
+        r"this run|my run|attempt|missing|fail|retr(y|ied|ies)|429|happened|status|summary|"
+        r"did .*discover|observed|landed|mapped|succeed|outcome|which file format",
         q,
     )
-    if guidance and not re.search("missing|fail|retry", q) or history:
+    if not incident or history:
         choices = {}
-    if re.search(r"replay|backfill", q):
+    if not measured and re.search(r"replay|backfill", q):
         choices = {}
         if not any(p["doc"] == "replay" for p in passages):
             base["notice"] = "No current replay guide was retrieved. Verify with the operator."
             return base
+    if measured:
+        choices = dict(report["evidence"])
     for i, p in enumerate(passages, 1):
+        if measured and expected and p["heading"] != heading:
+            continue
+        if (
+            report
+            and report["warning"]
+            and not expected
+            and p["heading"] in {"Expected Bronze volume", "Pagination and API completeness"}
+        ):
+            continue
+        if measured and not expected and not re.search("why|how did|what happened", q):
+            continue
+        if (
+            incident
+            and not measured
+            and not re.search("why|how should|what should|where|429|previous", q)
+            and not history
+        ):
+            continue
         if p["doc"] == "incident" and not history:
             continue
         if history and any(s["doc"] == "incident" for s in passages) and p["doc"] != "incident":
@@ -213,6 +305,7 @@ def answer(db, question, dag=None, run=None, generate=True):
     if (
         not choices
         or not passages
+        and not measured
         and not (
             report
             and re.search(
@@ -222,25 +315,63 @@ def answer(db, question, dag=None, run=None, generate=True):
     ):
         base["notice"] = "Insufficient evidence. Try a sales ingestion or recovery question."
         return base
+    if measured and "summary" not in q and not re.search("why|what happened|how did|reconcil", q):
+        choices = {k: v for k, v in choices.items() if k == "B" or k.startswith("K")}
     selected = list(choices)[:3]
     base["method"] = "extractive"
     if generate:
         try:
             selected = models.synthesize(question, choices)
+            if not selected or any(k not in choices for k in selected):
+                raise ValueError("Invalid evidence selection")
             base["method"] = models.CHAT
         except UNAVAILABLE:
-            base["notice"] = "Local model unavailable or citation invalid. Showing direct evidence."
+            selected = list(choices)[:3]
+            base["notice"] = " ".join(
+                filter(
+                    None,
+                    [
+                        base["notice"],
+                        "Local model unavailable or citation invalid. Showing direct evidence.",
+                    ],
+                )
+            )
     # Always anchor numeric and retry questions in the selected run.
     required = []
-    if "B" in choices and re.search("rows|count|how many.*bronze", q):
+    if "B" in choices and measured:
         required.append("B")
     if "R" in choices and re.search("retr|missing|recover|fail|429|happened|discovery|attempt", q):
         required.extend(k for k in choices if k.startswith("D") or k in ["R", "T"])
     if "S" in choices and re.search("summary|agree|reconcil", q):
         required.append("S")
-    if guidance and not history and "K1" in choices:
+    if not incident and not history and "K1" in choices:
         required.append("K1")
-    if re.search("backfill|replay", q):
-        required.extend(f"K{i}" for i, p in enumerate(passages, 1) if p["doc"] == "replay")
-    base["answer"] = [{"id": k, "text": choices[k]} for k in dict.fromkeys(required + selected)]
+    if not measured and re.search("backfill|replay", q):
+        required.extend(
+            f"K{i}"
+            for i, p in enumerate(passages, 1)
+            if p["doc"] == "replay" and f"K{i}" in choices
+        )
+    if measured and expected:
+        guides = [i for i in choices if i.startswith("K")]
+        required.extend(guides)
+        if not guides:
+            base["notice"] = "No current volume contract was retrieved."
+    base["selected_ids"] = selected
+    base["required_ids"] = list(dict.fromkeys(required))
+    base["answer_type"] = (
+        "comparison" if measured and expected else "observation" if measured else "evidence"
+    )
+    base["answer"] = [
+        {
+            "id": k,
+            "text": choices[k],
+            "kind": "Expected"
+            if k.startswith("K") and expected
+            else "Guidance"
+            if k.startswith("K")
+            else "Observed",
+        }
+        for k in dict.fromkeys(required + selected)
+    ]
     return base

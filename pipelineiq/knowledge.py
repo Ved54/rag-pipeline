@@ -116,7 +116,6 @@ def publish(cur, doc, key, model):
             cur.execute("UPDATE knowledge.versions SET stale=true WHERE doc=%s AND active", (name,))
         return {"rejected": 1}
     if prev == (rev, checksum, model, PROCESSOR):
-        cur.execute("UPDATE knowledge.versions SET stale=false WHERE doc=%s AND active", (name,))
         return {"unchanged": 1}
 
     parts = [] if doc["retired"] else list(chunks(doc["body"]))
@@ -172,23 +171,85 @@ def publish(cur, doc, key, model):
     }
 
 
+def request(cur, doc):
+    """Commit the revision watermark before any fallible encoder work."""
+    name, rev = doc["doc"], doc["revision"]
+    cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (name,))
+    cur.execute("""SELECT revision FROM knowledge.versions WHERE doc=%s AND active""", (name,))
+    active = cur.fetchone()
+    if active and rev < active[0]:
+        return False
+    cur.execute(
+        """INSERT INTO knowledge.requests AS r(doc,revision,withdrawal)
+                   VALUES (%s,%s,%s) ON CONFLICT (doc) DO UPDATE
+                   SET revision=excluded.revision, withdrawal=excluded.withdrawal,
+                       pending=true
+                   WHERE r.revision < excluded.revision OR
+                   (r.revision=excluded.revision AND r.withdrawal=excluded.withdrawal)""",
+        (name, rev, doc["retired"]),
+    )
+    return cur.rowcount == 1
+
+
+def apply_document(db, doc, key):
+    name, rev = doc["doc"], doc["revision"]
+    with db, db.cursor() as cur:
+        if not request(cur, doc):
+            return {"rejected": 1}
+    try:
+        with db, db.cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (name,))
+            cur.execute("SELECT revision FROM knowledge.requests WHERE doc=%s", (name,))
+            if cur.fetchone()[0] != rev:
+                return {"rejected": 1}
+            # Withdrawals contain no chunks and must work during a model outage.
+            model = "withdrawal" if doc["retired"] else models.version(models.EMBED)
+            result = publish(cur, doc, key, model)
+            if "rejected" in result:
+                cur.execute(
+                    "UPDATE knowledge.requests SET failure='revision_conflict' WHERE doc=%s",
+                    (name,),
+                )
+            else:
+                cur.execute(
+                    "UPDATE knowledge.requests SET pending=false,failure=NULL WHERE doc=%s", (name,)
+                )
+                cur.execute(
+                    "UPDATE knowledge.versions SET stale=false WHERE active AND doc=%s", (name,)
+                )
+            return result
+    except Exception as exc:
+        with db, db.cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (name,))
+            cur.execute(
+                """UPDATE knowledge.requests SET failure=%s
+                           WHERE doc=%s AND revision=%s AND pending""",
+                (type(exc).__name__, name, rev),
+            )
+            if cur.rowcount:
+                cur.execute(
+                    "UPDATE knowledge.versions SET stale=true WHERE active AND doc=%s", (name,)
+                )
+        raise
+
+
 def index(manifest):
     s3 = client()
     with audit("knowledge.index") as (log, batch, stats), closing(psycopg2.connect("")) as db:
-        model = models.version(models.EMBED)
         stats["embedded"] = 0
+        documents = []
         for key in get(s3, manifest):
             doc = get(s3, key)
-            try:
-                with db, db.cursor() as cur:
-                    result = publish(cur, doc, key, model)
-            except Exception:
-                log.execute(
-                    """UPDATE knowledge.versions SET stale=true WHERE active AND doc=%s
-                               AND revision<=%s""",
-                    (doc["doc"], doc["revision"]),
-                )
-                raise
+            if doc["retired"]:
+                # Apply withdrawals before processing any model-dependent content.
+                result = apply_document(db, doc, key)
+                if "rejected" in result:
+                    reject(log, batch, key, "revision_conflict")
+                stats.update(result)
+            else:
+                documents.append((doc, key))
+        for doc, key in documents:
+            result = apply_document(db, doc, key)
             if "rejected" in result:
                 reject(log, batch, key, "revision_conflict")
             stats.update(result)

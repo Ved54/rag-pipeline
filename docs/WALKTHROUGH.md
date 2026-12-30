@@ -18,8 +18,12 @@ docker compose exec db psql -U postgres -d pipelineiq
 SELECT run_id, attempt, observed, missing
 FROM ops.discovery ORDER BY run_id, attempt;
 
-SELECT dag_id, run_id, count(*) AS outputs, sum(rows) AS bronze_rows
-FROM ops.run_outputs GROUP BY 1,2;
+SELECT dag_id, run_id, status, destinations, total, summary_rows
+FROM ops.reconciliation ORDER BY 1,2;
+
+SELECT dag_id, run_id, task_id, map_index, attempt, object_key, competing_key
+FROM ops.observations JOIN ops.disputes ON object_key = original_key
+ORDER BY 1,2,3,4,5;
 
 SELECT doc, revision, active, stale, retired, count(c.ordinal) AS sections
 FROM knowledge.versions v LEFT JOIN knowledge.chunks c ON c.version_id = v.id
@@ -31,7 +35,9 @@ FROM audit.ingestions ORDER BY id DESC LIMIT 12;
 SELECT * FROM audit.rejects ORDER BY ingestion_id DESC LIMIT 10;
 ```
 
-The bundled traces produce two independent runs. Expect five MinIO outputs totaling 140 and one API output totaling 62. Never group by date alone. Exit psql with `\q`. Run `./scripts/refresh` and inspect the counters. Expect 11 unchanged events and zero new embeddings with the original files.
+The bundled traces produce two independent runs. Expect five MinIO outputs totaling 140 and one API output totaling 62. Never group by date alone. Exit psql with `\q`. Run `./scripts/refresh` and inspect the counters. Expect 11 unchanged events and zero new embeddings with the original files. Unchanged means the content key was already ingested in SQL. The ordinary event replay skips its bytes. Run `./scripts/verify-archive` to read the entire bucket plus the event, dispute and document keys referenced from SQL. The command lists missing or damaged keys and exits nonzero without changing facts. It cannot detect deletion of an unreferenced manifest.
+
+For subscriber totals use `ops.reconciliation.total`. The `ops.run_outputs` view preserves individually observed outputs when a delivery is incomplete or disagrees with its summary. Summing that view yourself bypasses the publication check. The `ops.events` table retains first-seen evidence for inspection. Current disputes link it to competing payloads in `ops.disputes`. A later attempt for the same task and map index supersedes that dispute. Replaying either original does not resolve it.
 
 ## 3. Import from the sales project
 
@@ -64,9 +70,15 @@ curl -fsS http://localhost:8100/refreshes
 
 A task may finish with a partial audit if individual inputs are rejected. Check both audit tables. A transport failure raises an exception for Airflow retries. A failed publication rolls back that document, while successful publications of other documents remain available. When Ollama is offline, new embeddings cannot publish. Existing text remains available to keyword search. Restore the service with `./scripts/models` and run `./scripts/refresh`.
 
-On a model digest mismatch, compare the installed artifact with [the reviewed pins](../pipelineiq/models.py). Review any intended replacement, update its digest and verify dimension compatibility before reindexing. A different embedding dimension needs a schema migration. SQL initialization runs only on a fresh volume.
+On a model digest mismatch, compare the installed artifact with [the reviewed pins](../pipelineiq/models.py). Review any intended replacement, update its digest and verify dimension compatibility before reindexing. A different embedding dimension needs a schema migration. The initial schema runs on a fresh volume. The idempotent reliability upgrade also runs during `./scripts/up`. Restart any running old stack with `./scripts/stop` followed by `./scripts/up` to reload the Python code. Re-import prior rejected exports when upgrading an older stack if the input files are no longer in the mirror.
 
-## 6. Explain the design in an interview
+## 6. Reproduce the independent review
+
+Start with `./scripts/up` once to download the models, then `./scripts/stop`. Run `./scripts/review-test` from the repository. This command requires Compose with YAML `!reset` support. It uses its own project name, disposable volumes, a temporary event mirror and no published ports. It reuses the stopped local model cache. Expect an intentional partial audit and disputed runs during the second refresh. Only this disposable stack is used for the mutation, competing events, object corruption, withdrawal and outage drills. Its exit trap removes the disposable services and volumes.
+
+For the UI check, compare the warnings and unknown headline under both generation settings. A failed model call can add a fallback notice. The reconciliation warning comes from the database and stays visible independently.
+
+## 7. Explain the design in an interview
 
 **Why store events separately?** SQL preserves exact attempt identities, set differences and numeric counts. Similarity search finds related advice but cannot reliably add rows or determine a missing filename.
 

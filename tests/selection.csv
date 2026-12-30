@@ -1,0 +1,13 @@
+scope,question,heading_prefix
+api,What happens when the endpoint tells us to slow down?,HTTP 429
+api,How do I know the last page did not omit records?,Pagination
+files,Why is the parsed date blank?,Invalid timestamps
+files,Which file has pipes between fields?,Missing file
+files,How much data should arrive per input?,Expected Bronze
+files,Do the fan-out tasks begin with one object absent?,Discovery and retry
+files,How should I prepare to clear tasks?,Before replay
+files,We fixed the issue. How do we confirm publication?,After recovery
+files,Where can I find the bad records?,Quarantine
+files,Who put the withheld file back during the previous exercise?,Previous missing
+api,How many more tries are allowed after the first request?,HTTP 429
+api,Can I trust the first page total?,Pagination
