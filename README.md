@@ -49,11 +49,25 @@ The API returns a reconciliation status, an optional total and the event timelin
 | --- | --- |
 | `reconciled` | Current output events match the successful summary |
 | `observed` | Complete observed outputs, no current summary to cross-check |
+| `partition_conflict` | One DAG and run ID has multiple logical dates. Withhold the date and all counts, even after a higher attempt |
 | `disputed` | Conflicting versions of a current attempt. Withhold the total until a later attempt resolves it |
 | `duplicate_destination` | More than one current task reports the same source or URI. Withhold the total |
 | `summary_mismatch`, `invalid_counters`, `incomplete`, `unknown` | Suppress the total and display the discrepancy or missing evidence |
 
 If the requested DAG or ISO date conflicts with the selection, the response asks the operator to change scope. For observed row questions, missing evidence produces an unknown result. Comparisons label contract expectations separately. The figures describe exported observations. Verifying physical Parquet objects requires an independent check in the sales stack.
+
+### Ask for the measurement you need
+
+Try these questions on the bundled MinIO run with Qwen enabled or disabled.
+
+| Question | Evidence | Expected answer |
+| --- | --- | --- |
+| How many rows reached Bronze? | `B` | 140 across five outputs |
+| How many records were in the CSV file? | `F_CSV` | 28 in the latest CSV output |
+| How many rows had null timestamps? | `N_TIMESTAMPS` | 5 across the five outputs |
+| What was the retry count? | `R` | One recorded retry |
+
+[Measurement routing](pipelineiq/measurements.py) supports a limited English vocabulary, one file format at a time, two null counters and recorded retries. A scoped question restricts the eligible evidence before model selection. The API retains the full report for inspection. The dashboard hides unrelated headline metrics for these answers. Unknown filters can produce a limitation notice. If two reports disagree on the same retry cause, the answer keeps the recorded retry and flags the disputed cause. A later successful output can still supply a row count.
 
 ## Follow the data
 
@@ -79,7 +93,7 @@ flowchart LR
 
 - [Airflow DAGs](dags/incident_pipelines.py) pass manifest keys through XCom. `sync_sales_runs` runs every 15 minutes. `index_knowledge` runs every six hours. Both also accept manual runs.
 - [Event ingestion](pipelineiq/events.py) validates allowed metrics and paths, preserves retries, skips known content and quarantines conflicting identities. [SQL](sql/01-init.sql) compares sets and uses the latest outcome per mapped task. The [reconciliation views](sql/02-reliability.sql) exclude ambiguous destinations and keep earlier attempts out of current totals.
-- [Knowledge ingestion](pipelineiq/knowledge.py) separates source revision, processor version and model digest. Changed sections generate new embeddings. A transaction switches the active version only after complete publication. Explicit retirement preserves history and needs no running encoder. Failed higher revisions leave a warning even after an older manifest is replayed.
+- [Knowledge ingestion](pipelineiq/knowledge.py) registers requested revisions for the entire manifest before embedding. Older active versions show a stale warning while replacements are pending. Withdrawals take priority and need no running encoder. Each successful publication switches versions in one transaction and reuses unchanged embeddings.
 - [Retrieval](pipelineiq/retrieval.py) fuses PostgreSQL full-text and exact cosine ranks, scoped to the selected DAG and active documents. SQL supplies measured facts. Qwen generates an ordered list of evidence IDs. The API validates the IDs, attaches required facts and renders the original text. This is extractive RAG. Unsupported questions can receive a limitation notice. Model outages fall back to direct evidence.
 - [Test results](docs/VERIFICATION.md) cover the live containers, regression tests and a comparison with lexical retrieval. [Walkthrough](docs/WALKTHROUGH.md) includes SQL, source integration and failure exercises.
 

@@ -1,0 +1,9 @@
+scope,question,heading_prefix
+api,"When further requests are throttled, how does Airflow respond?",HTTP 429
+files,Why is the file-ending txt instead of psv?,Missing file
+files,Where do we investigate a discarded sale?,Quarantine
+files,How does the normalizer handle a date it cannot parse?,Invalid timestamps
+files,Where do we look for withheld orders before clearing downstream work?,Before replay
+api,Is there evidence that the last response page included every record?,Pagination
+files,Which check should be made before mailing corrected numbers again?,After recovery
+files,Can mapped ingestion proceed when one input is absent?,Discovery and retry

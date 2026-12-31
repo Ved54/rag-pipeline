@@ -36,7 +36,7 @@ def count(event, n):
 
 
 def seed():
-    payload = []
+    payload = list(scoped_inputs())
     for i in range(6):
         pair = [API[1], count(API[1], 620)]
         payload += make(f"d{i}", pair if i % 2 else pair[::-1])
@@ -63,13 +63,198 @@ def ask(dag, run, q, generate):
     return response.json()
 
 
-def check_ui(run, generate):
+def alternate_date():
+    event = count(API[1], 620)
+    event["metrics"]["output_uri"] = event["metrics"]["output_uri"].replace("06-02", "06-03")
+    return event | {"attempt": 3, "ds": "2025-06-03"}
+
+
+def scoped_inputs():
+    for i in range(6):
+        pair = [API[1], alternate_date()]
+        yield from make(f"dates{i}", pair if i % 2 else pair[::-1])
+    for i in range(2):
+        retries = [API[0], API[0] | {"metrics": {"http_status": 503}}]
+        yield from make(f"retry{i}", (retries if i else retries[::-1]) + [API[1]])
+    csv = count(FILES[3], 37)
+    csv["metrics"]["null_timestamps"] = 0
+    summary = FILES[-1] | {
+        "metrics": FILES[-1]["metrics"] | {"total_rows": 142, "total_null_timestamps": 4}
+    }
+    yield from make(
+        "unequal", FILES[:4] + [count(FILES[4], 21)] + FILES[5:-1] + [csv | {"attempt": 2}, summary]
+    )
+    yield from make("twice", [API[0], API[0] | {"attempt": 2}, API[1] | {"attempt": 3}])
+    yield from make("no_csv", FILES[:3] + FILES[4:-1])
+
+
+def investigate(run, question, generate):
     app = AppTest.from_file("../pipelineiq/ui.py", default_timeout=120).run()
     option = next(v for v in app.selectbox[0].options if v.endswith(" · " + run))
     app.selectbox[0].select(option).run()
     app.toggle[0].set_value(generate).run()
+    if question:
+        app.text_input[0].set_value(question)
     app.button[-1].click().run()
-    assert not app.exception and not app.error and app.warning
+    assert not app.exception and not app.error
+    return app
+
+
+def check_partition(db, run):
+    assert rows(db, "SELECT ds,status,total FROM ops.reconciliation WHERE run_id=%s", (run,)) == [
+        {"ds": None, "status": "partition_conflict", "total": None}
+    ]
+    for generate in (True, False):
+        result = ask(events.API, run, "How many API rows landed?", generate)
+        report = result["report"]
+        assert result["notice"] and not result["answer"] and report["ds"] is None
+        assert report["reconciliation"]["dates"] == ["2025-06-02", "2025-06-03"]
+        assert report["reconciliation"]["total"] is None and not report["outputs"]
+        assert not report["evidence"] and report["retry_events"] is None
+    check_ui(run, True)
+
+
+def check_scoped(db, s3):
+    for i in range(6):
+        check_partition(db, f"dates{i}")
+    for i in range(3):
+        run = f"dates_split{i}"
+        pair = make(run, [API[1], alternate_date()])
+        keys = [manifest(s3, [e]) for e in pair]
+        if i == 2:
+            with ThreadPoolExecutor(2) as pool:
+                list(pool.map(events.sync, keys))
+        else:
+            for key in keys if i else keys[::-1]:
+                events.sync(key)
+        check_partition(db, run)
+        events.sync(manifest(s3, make(run, [API[1] | {"attempt": 4}])))
+        assert events.sync(manifest(s3, pair)) == {"unchanged": 2}
+        check_partition(db, run)
+    # Prior versions left different-attempt date mismatches only in the
+    # reject log and MinIO. Simulate an upgrade with no local copy left.
+    event, alternate = make("legacy_dates", [API[1], alternate_date()])
+    original = manifest(s3, [event])
+    events.sync(original)
+    key = storage.put(s3, "events", alternate)
+    with storage.audit("events.sync") as (cur, batch, stats):
+        storage.reject(cur, batch, key, "partition_mismatch")
+        stats["rejected"] += 1
+    assert events.sync(original) == {"unchanged": 1, "rejected": 1}
+    check_partition(db, "legacy_dates")
+    assert events.sync(original) == {"unchanged": 1}
+    print(
+        "Six conflicting dates, split arrivals, race, legacy rejection, replay and later attempts withheld."
+    )
+    for generate in (True, False):
+        for i in range(2):
+            q = "Which HTTP code caused the retry?"
+            run = f"retry{i}"
+            result = ask(events.API, run, q, generate)
+            report = result["report"]
+            assert report["retry_events"] == 1 and report["reconciliation"]["total"] == 62
+            assert (
+                report["timeline"][0]["disputed"]
+                and len(report["timeline"][0]["alternatives"]) == 1
+            )
+            assert result["notice"] and result["required_ids"] == ["R"]
+            (item,) = result["answer"]
+            assert (
+                "contested" in item["text"]
+                and "429" not in item["text"]
+                and "503" not in item["text"]
+            )
+            retry = report["timeline"][0]
+            refs = [retry["object_key"], *retry["alternatives"]]
+            assert {storage.get(s3, ref)["metrics"]["http_status"] for ref in refs} == {429, 503}
+            app = investigate(run, q, generate)
+            visible = " ".join(m.value for m in app.markdown)
+            assert app.warning and "contested" in visible
+            assert "429" not in visible and "503" not in visible
+        for run, q, key, value in [
+            (
+                "unequal",
+                "How many records were in the CSV file?",
+                "F_CSV",
+                "37 Bronze rows on attempt 2",
+            ),
+            ("unequal", "How many rows did PSV contribute?", "F_PSV", "21 Bronze rows"),
+            (
+                "unequal",
+                "How many CSV rows had null timestamps?",
+                "N_TIMESTAMPS_CSV",
+                "0 rows with null timestamps",
+            ),
+            (
+                "unequal",
+                "How many rows had null timestamps?",
+                "N_TIMESTAMPS",
+                "4 rows with null timestamps",
+            ),
+            ("unequal", "How many rows reached Bronze?", "B", "142 Bronze rows"),
+            ("twice", "What was the retry count?", "R", "Recorded retry events: 2."),
+            ("twice", "How many retries were recorded?", "R", "Recorded retry events: 2."),
+        ]:
+            dag = events.API if run == "twice" else events.FILES
+            result = ask(dag, run, q, generate)
+            assert result["method"] == (knowledge.models.CHAT if generate else "extractive")
+            assert result["required_ids"] == result["selected_ids"] == [key]
+            (item,) = result["answer"]
+            assert item["kind"] == "Observed" and item["id"] == key and value in item["text"]
+            app = investigate(run, q, generate)
+            assert any(value in m.value for m in app.markdown)
+            if key != "B":
+                assert not app.metric
+        result = ask(events.FILES, "no_csv", "How many rows were in the CSV file?", generate)
+        assert result["notice"] and not result["answer"]
+    print(
+        "Disputed retry, uneven files, zero nulls, missing source, retries and total checked in HTTP/UI."
+    )
+
+
+def mixed_guides(db, s3):
+    def state():
+        return rows(
+            db,
+            """SELECT v.doc,v.revision,r.revision AS requested,v.stale,r.pending,r.failure
+          FROM knowledge.versions v JOIN knowledge.requests r USING(doc)
+          WHERE v.active AND v.doc IN ('api','replay') ORDER BY v.doc""",
+        )
+
+    for rev, names in [(3, ("api", "replay")), (4, ("replay", "api"))]:
+        keys = []
+        for name in names:
+            doc = knowledge.parse(name, Path(f"knowledge/{name}.md").read_text())
+            doc.update(revision=rev, body=doc["body"] + f" Verify approval step {rev}.")
+            keys.append(storage.put(s3, "documents", doc))
+        batch = storage.put(s3, "knowledge-manifests", keys)
+        with patch.object(knowledge.models, "embed", return_value=[]), pytest.raises(ValueError):
+            knowledge.index(batch)
+        failed = state()
+        assert len(failed) == 2
+        assert all(
+            r["stale"] and r["pending"] and r["requested"] == rev > r["revision"] for r in failed
+        )
+        assert [r["doc"] for r in failed if r["failure"]] == [names[0]]
+        for name, q in [
+            ("api", "How does API pagination work?"),
+            ("replay", "What should I check before replay?"),
+        ]:
+            result = ask(None, None, q, False)
+            assert any(p["doc"] == name and p["stale"] for p in result["sources"])
+        assert knowledge.index(batch)["published"] == 2
+        assert all(
+            r["revision"] == rev and not (r["pending"] or r["stale"] or r["failure"])
+            for r in state()
+        )
+    print(
+        "Both guide orders showed two pending replacements after first encoder failure and cleared on recovery."
+    )
+
+
+def check_ui(run, generate):
+    app = investigate(run, None, generate)
+    assert app.warning
     assert app.metric[-1].value == "Unknown"
 
 
@@ -163,7 +348,7 @@ def guide(s3, rev):
     doc["revision"] = rev
     if rev == 2:
         doc["body"] = doc["body"].replace("1. Check", "1. Verify approvals. Check")
-    if rev == 3:
+    if rev == 5:
         doc.update(body="", retired=True)
     return storage.put(s3, "knowledge-manifests", [storage.put(s3, "documents", doc)])
 
@@ -196,7 +381,7 @@ def recovery(db, s3):
 def offline(db, s3):
     check_ui("duplicate", True)
     check_ui("mismatch", True)
-    assert knowledge.index(guide(s3, 3)) == {"embedded": 0, "retired": 1, "reused": 0}
+    assert knowledge.index(guide(s3, 5)) == {"embedded": 0, "retired": 1, "reused": 0}
     assert knowledge.index(guide(s3, 2))["rejected"] == 1
     no_guide()
     print("Offline warnings and model-independent withdrawal passed")
@@ -233,9 +418,11 @@ if __name__ == "__main__":
             seed()
         elif sys.argv[1] == "check":
             checks(conn)
+            check_scoped(conn, s3)
             conflicts(conn, s3)
             archive(conn, s3)
             recovery(conn, s3)
+            mixed_guides(conn, s3)
         elif sys.argv[1] == "offline":
             offline(conn, s3)
         elif sys.argv[1] == "online":

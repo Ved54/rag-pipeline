@@ -188,14 +188,15 @@ def request(cur, doc):
                    (r.revision=excluded.revision AND r.withdrawal=excluded.withdrawal)""",
         (name, rev, doc["retired"]),
     )
-    return cur.rowcount == 1
+    if not cur.rowcount:
+        return False
+    if active and rev > active[0]:
+        cur.execute("UPDATE knowledge.versions SET stale=true WHERE doc=%s AND active", (name,))
+    return True
 
 
 def apply_document(db, doc, key):
     name, rev = doc["doc"], doc["revision"]
-    with db, db.cursor() as cur:
-        if not request(cur, doc):
-            return {"rejected": 1}
     try:
         with db, db.cursor() as cur:
             cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (name,))
@@ -240,15 +241,18 @@ def index(manifest):
         documents = []
         for key in get(s3, manifest):
             doc = get(s3, key)
-            if doc["retired"]:
-                # Apply withdrawals before processing any model-dependent content.
-                result = apply_document(db, doc, key)
-                if "rejected" in result:
-                    reject(log, batch, key, "revision_conflict")
-                stats.update(result)
-            else:
+            # Register *all* revisions before the first encoder call. A failure
+            # on an earlier guide must not leave later revisions looking current.
+            with db, db.cursor() as cur:
+                accepted = request(cur, doc)
+            if accepted:
                 documents.append((doc, key))
-        for doc, key in documents:
+            else:
+                reject(log, batch, key, "revision_conflict")
+                stats["rejected"] += 1
+        # Withdrawals run first and pending withdrawals are hidden even if
+        # the worker stops between registration and publication.
+        for doc, key in sorted(documents, key=lambda pair: not pair[0]["retired"]):
             result = apply_document(db, doc, key)
             if "rejected" in result:
                 reject(log, batch, key, "revision_conflict")

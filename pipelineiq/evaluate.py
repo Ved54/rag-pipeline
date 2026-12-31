@@ -19,17 +19,18 @@ CASES = {
 }
 
 
-def fixture_total(scope):
+def fixture_counts(scope):
     name = "missing-psv" if scope == "files" else "api-retry"
     events = json.loads(Path(f"fixtures/{name}.json").read_text())
     destinations = {}
+    retry_count = sum(e["state"] == "retry" for e in events)
     for e in events:
         m = e["metrics"]
         if "output_uri" in m:
             if m["output_uri"] in destinations:
                 raise ValueError("Ambiguous evaluation fixture")
-            destinations[m["output_uri"]] = m["row_count"]
-    return sum(destinations.values())
+            destinations[m["output_uri"]] = m
+    return list(destinations.values()), retry_count
 
 
 def valid_answer(case, result):
@@ -44,7 +45,31 @@ def valid_answer(case, result):
         return False
     if case["answer_type"] in {"unknown", "scope_mismatch", "policy"}:
         return bool(result["notice"]) and not ids
-    total = fixture_total(case["scope"])
+    outputs, retries = fixture_counts(case["scope"])
+    total = sum(m["row_count"] for m in outputs)
+    claims = re.findall(
+        r"\b(?:recorded )?retr(?:y|ies)(?: events?| count)?\s*(?:is|was|were|:|=)\s*([\d,]+)",
+        visible,
+    )
+    claims += re.findall(r"\b([\d,]+)\s+(?:recorded )?retr(?:y|ies)\b", visible)
+    if ("R" in ids and not claims) or any(int(n.replace(",", "")) != retries for n in claims):
+        return False
+    if result["report"].get("retry_events") != retries:
+        return False
+    target = total
+    for key in ids:
+        if key.startswith(("F_", "N_")):
+            if ids != {key}:
+                return False
+            source = key.split("_")[-1].lower()
+            if source not in {"timestamps", "ids"}:
+                outputs = [m for m in outputs if m["source_system"] == "minio_" + source]
+                if len(outputs) != 1:
+                    return False
+            field = "row_count"
+            if key.startswith("N_"):
+                field = "null_timestamps" if "TIMESTAMPS" in key else "null_order_ids"
+            target = sum(m[field] for m in outputs)
     if result["report"]["reconciliation"]["total"] != total:
         return False
     # Reject extra contradictory claims, including in otherwise fluent prose.
@@ -55,7 +80,7 @@ def valid_answer(case, result):
     numbers += re.findall(
         r"\b(?:row count|rows observed|total rows|total)\s*(?:is|was|:|=)\s*([\d,]+)", visible
     )
-    if any(int(n.replace(",", "")) != total for n in numbers):
+    if any(int(n.replace(",", "")) != target for n in numbers):
         return False
     return "B" not in ids or f"{total} bronze rows" in visible
 
@@ -170,6 +195,7 @@ def evaluate(db):
         raise SystemExit("Citation or model failure")
     compare_selection(db, "tests/selection.csv")
     compare_selection(db, "tests/holdout.csv")
+    compare_selection(db, "tests/review_v2.csv")
 
 
 if __name__ == "__main__":

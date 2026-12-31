@@ -132,29 +132,28 @@ def snapshot(*, with_batch=False):
 def insert(cur, event, key):
     e = validate(event)
     cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (e["dag_id"] + e["run_id"],))
+    # Store every valid identity as evidence. Never assign a run's date
+    # based on insertion order. SQL checks the union of all retained claims.
     cur.execute(
-        "SELECT ds::text FROM ops.events WHERE dag_id=%s AND run_id=%s LIMIT 1",
-        (e["dag_id"], e["run_id"]),
+        """SELECT EXISTS(SELECT FROM ops.events
+                         WHERE dag_id=%s AND run_id=%s AND ds<>%s)""",
+        (e["dag_id"], e["run_id"], e["ds"]),
     )
-    row = cur.fetchone()
-    if not row or row[0] == e["ds"]:
-        values = [e[c] for c in COLUMNS[:-1]] + [Json(e["metrics"]), key]
-        cur.execute(
-            """INSERT INTO ops.events VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                       ON CONFLICT DO NOTHING""",
-            values,
-        )
-        if cur.rowcount:
-            return "inserted"
-    # Even an alternate date can be a second claim about the same identity.
+    mismatch = cur.fetchone()[0]
+    values = [e[c] for c in COLUMNS[:-1]] + [Json(e["metrics"]), key]
+    cur.execute(
+        """INSERT INTO ops.events VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                   ON CONFLICT DO NOTHING""",
+        values,
+    )
+    if cur.rowcount:
+        return "rejected" if mismatch else "inserted"
     cur.execute(
         """SELECT object_key FROM ops.events WHERE dag_id=%s AND run_id=%s
                    AND task_id=%s AND map_index=%s AND attempt=%s AND state=%s""",
         [e[c] for c in ("dag_id", "run_id", "task_id", "map_index", "attempt", "state")],
     )
     existing = cur.fetchone()
-    if existing is None:
-        return "rejected"
     original = existing[0]
     if original == key:
         return "unchanged"
@@ -163,13 +162,23 @@ def insert(cur, event, key):
                    VALUES (%s,%s,%s) ON CONFLICT DO NOTHING""",
         (original, key, Json(e)),
     )
-    return "disputed" if cur.rowcount else "unchanged"
+    if not cur.rowcount:
+        return "unchanged"
+    return "rejected" if mismatch else "disputed"
 
 
 def sync(manifest):
     s3 = client()
     with audit("events.sync") as (log, batch, stats), closing(psycopg2.connect("")) as db:
-        keys = get(s3, manifest)
+        keys = set(get(s3, manifest))
+        # Older syncs kept only an audit entry for some rejected dates.
+        # Recover those snapshots even when the local mirror has moved on.
+        log.execute("""SELECT DISTINCT source FROM audit.rejects a
+                       WHERE reason='partition_mismatch'
+                         AND NOT EXISTS (SELECT FROM ops.events WHERE object_key=a.source)
+                         AND NOT EXISTS (SELECT FROM ops.disputes WHERE competing_key=a.source)""")
+        keys.update(source for (source,) in log)
+        keys = sorted(keys)
         # A content key uniquely identifies a validated payload. Skip the
         # object read and insertion when that exact event is already durable.
         log.execute(

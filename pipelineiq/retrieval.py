@@ -7,6 +7,7 @@ from psycopg2.extras import RealDictCursor
 
 from pipelineiq import models
 from pipelineiq.events import API, FILES, landing_uri
+from pipelineiq.measurements import formats, requested_metric, scoped_evidence
 
 UNAVAILABLE = (ValueError, RuntimeError, KeyError, TypeError, requests.RequestException)
 
@@ -20,12 +21,13 @@ def rows(db, sql, args=()):
 def runs(db):
     return rows(
         db,
-        """SELECT dag_id,run_id,ds,max(event_time) AS last_seen,count(*) AS events
-                       FROM ops.events GROUP BY dag_id,run_id,ds ORDER BY last_seen DESC""",
+        """SELECT dag_id,run_id,p.ds,max(event_time) AS last_seen,count(*) AS events
+                       FROM ops.events JOIN ops.run_partitions p USING(dag_id,run_id) GROUP BY dag_id,run_id,p.ds ORDER BY last_seen DESC""",
     )
 
 
 WARNINGS = {
+    "partition_conflict": "Conflicting logical dates for this run. Counts withheld. Verify the original partition and use a corrected run ID.",
     "invalid_counters": "A null counter exceeds its reported row count. Total withheld.",
     "disputed": "Conflicting reports for the same attempt. Total withheld until a later attempt resolves the dispute.",
     "duplicate_destination": "Duplicate source or Bronze destination across mapped tasks. Total withheld.",
@@ -39,7 +41,7 @@ def facts(db, dag, run):
     args = (dag, run)
     events = rows(
         db,
-        """SELECT ds,event_time,task_id,map_index,attempt,state,metrics,object_key,disputed,
+        """SELECT ds,event_time,task_id,map_index,attempt,state,metrics,object_key,disputed,attempt=newest AS current,
                          ARRAY(SELECT competing_key FROM ops.disputes
                                WHERE original_key=object_key ORDER BY competing_key) AS alternatives
                          FROM ops.observations WHERE dag_id=%s AND run_id=%s
@@ -56,18 +58,18 @@ def facts(db, dag, run):
     )
     check = rows(
         db,
-        "SELECT status,total,summary_rows,destinations FROM ops.reconciliation WHERE dag_id=%s AND run_id=%s",
+        "SELECT status,total,summary_rows,destinations,ds,dates FROM ops.reconciliation WHERE dag_id=%s AND run_id=%s",
         args,
     )[0]
     outputs = rows(
         db,
-        """SELECT source,rows,uri,r.total FROM ops.run_outputs
+        """SELECT source,rows,uri,r.total,attempt,null_timestamps,null_order_ids,object_key FROM ops.run_outputs
                     JOIN ops.reconciliation r USING(dag_id,run_id)
                     WHERE dag_id=%s AND run_id=%s ORDER BY source""",
         args,
     )
     warning = WARNINGS.get(check["status"])
-    scope = f"{dag} on {events[0]['ds']}"
+    scope = f"{dag} on {check['ds']}"
     retries = [e for e in events if e["state"] == "retry"]
     texts = {}
     for item in observations:
@@ -83,12 +85,15 @@ def facts(db, dag, run):
                 + "."
             )
         texts[f"D{n}"] = prefix
+    contested_retry = any(e["disputed"] for e in retries)
     if retries:
         codes = [
             str(e["metrics"]["http_status"]) for e in retries if e["metrics"].get("http_status")
         ]
         texts["R"] = f"Recorded retry events: {len(retries)}."
-        if codes:
+        if contested_retry:
+            texts["R"] += " Retry cause contested. Inspect the competing reports in the timeline."
+        elif codes:
             texts["R"] += " HTTP " + ", ".join(codes) + "."
     else:
         texts["R"] = "No retry event was recorded. Unobserved attempts are unknown."
@@ -106,17 +111,19 @@ def facts(db, dag, run):
         f"{events[-1]['state']} on attempt {events[-1]['attempt']}. "
         "Final DAG state requires Airflow."
     )
+    ambiguous = check["status"] == "partition_conflict"
     return {
         "dag_id": dag,
         "run_id": run,
-        "ds": events[0]["ds"],
+        "ds": check["ds"],
         "discoveries": observations,
         "outputs": outputs,
         "reconciliation": check,
         "warning": warning,
-        "retry_events": len(retries),
+        "retry_events": None if ambiguous else len(retries),
+        "contested_retry": contested_retry,
         "timeline": events,
-        "evidence": texts,
+        "evidence": {} if ambiguous else texts,
     }
 
 
@@ -194,10 +201,14 @@ def wrong_scope(question, dag, report):
     q = question.casefold()
     if dag and (
         (dag == FILES and re.search(r"\bapi\b|ingest_api_orders", q))
-        or (dag == API and re.search(r"\bminio\b|ingest_minio_files|\bpsv\b", q))
+        or (dag == API and (re.search(r"\bminio\b|ingest_minio_files", q) or formats(q)))
     ):
         return True
-    return report and any(day != str(report["ds"]) for day in re.findall(r"\d{4}-\d{2}-\d{2}", q))
+    return (
+        report
+        and report["ds"]
+        and any(day != str(report["ds"]) for day in re.findall(r"\d{4}-\d{2}-\d{2}", q))
+    )
 
 
 def row_intent(q):
@@ -225,6 +236,9 @@ def answer(db, question, dag=None, run=None, generate=True):
         "notice": limit,
     }
     base.update(selected_ids=[], required_ids=[], answer_type="policy")
+    if report and report["reconciliation"]["status"] == "partition_conflict":
+        base.update(notice=report["warning"], answer_type="unknown")
+        return base
     if wrong_scope(question, dag, report):
         base.update(
             report=None,
@@ -236,6 +250,32 @@ def answer(db, question, dag=None, run=None, generate=True):
         return base
     q = question.casefold()
     measured, expected = row_intent(q)
+    metric = requested_metric(q, measured)
+    if (
+        report
+        and report["contested_retry"]
+        and not measured
+        and re.search(r"\b(?:http|code|[45]\d\d|cause|caused|reason)\b", q)
+    ):
+        metric = "R"
+    if metric:
+        base["metric"] = metric
+        if not report:
+            base.update(notice="Select a run for observed counts.", answer_type="unknown")
+            return base
+        value = scoped_evidence(report, metric)
+        if value is None:
+            base.update(
+                notice=report["warning"]
+                or "Unknown. This breakdown is unavailable or ambiguous in the selected run.",
+                answer_type="unknown",
+            )
+            return base
+        report["evidence"][metric] = value
+        base["answer_type"] = "evidence" if metric == "R" else "observation"
+        if metric == "R" and report["contested_retry"]:
+            base["notice"] = "Retry cause contested. No HTTP code can be confirmed."
+        return render(base, question, generate, {metric: value}, [metric])
     if measured and not report:
         base.update(notice="Select a run for observed row counts.", answer_type="unknown")
         return base
@@ -269,6 +309,8 @@ def answer(db, question, dag=None, run=None, generate=True):
         r"did .*discover|observed|landed|mapped|succeed|outcome|which file format",
         q,
     )
+    if re.search(r"can .*proceed|can .*begin|can .*start|should .*proceed", q):
+        incident = False
     if not incident or history:
         choices = {}
     if not measured and re.search(r"replay|backfill", q):
@@ -317,25 +359,6 @@ def answer(db, question, dag=None, run=None, generate=True):
         return base
     if measured and "summary" not in q and not re.search("why|what happened|how did|reconcil", q):
         choices = {k: v for k, v in choices.items() if k == "B" or k.startswith("K")}
-    selected = list(choices)[:3]
-    base["method"] = "extractive"
-    if generate:
-        try:
-            selected = models.synthesize(question, choices)
-            if not selected or any(k not in choices for k in selected):
-                raise ValueError("Invalid evidence selection")
-            base["method"] = models.CHAT
-        except UNAVAILABLE:
-            selected = list(choices)[:3]
-            base["notice"] = " ".join(
-                filter(
-                    None,
-                    [
-                        base["notice"],
-                        "Local model unavailable or citation invalid. Showing direct evidence.",
-                    ],
-                )
-            )
     # Always anchor numeric and retry questions in the selected run.
     required = []
     if "B" in choices and measured:
@@ -357,11 +380,34 @@ def answer(db, question, dag=None, run=None, generate=True):
         required.extend(guides)
         if not guides:
             base["notice"] = "No current volume contract was retrieved."
-    base["selected_ids"] = selected
-    base["required_ids"] = list(dict.fromkeys(required))
     base["answer_type"] = (
         "comparison" if measured and expected else "observation" if measured else "evidence"
     )
+    return render(base, question, generate, choices, required, expected)
+
+
+def render(base, question, generate, choices, required, expected=False):
+    selected = list(choices)[:3]
+    base["method"] = "extractive"
+    if generate:
+        try:
+            selected = models.synthesize(question, choices)
+            if not selected or any(k not in choices for k in selected):
+                raise ValueError("Invalid evidence selection")
+            base["method"] = models.CHAT
+        except UNAVAILABLE:
+            selected = list(choices)[:3]
+            base["notice"] = " ".join(
+                filter(
+                    None,
+                    [
+                        base["notice"],
+                        "Local model unavailable or citation invalid. Showing direct evidence.",
+                    ],
+                )
+            )
+    base["selected_ids"] = selected
+    base["required_ids"] = list(dict.fromkeys(required))
     base["answer"] = [
         {
             "id": k,

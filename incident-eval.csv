@@ -32,3 +32,12 @@ id,scope,question,required_heading,expected_text,answer_type,required_ids,prohib
 31,files,How can I reconcile the report after fixing the issue?,After recovery,raw.publication_history,evidence,,
 32,files,What was withheld during the earlier exercise?,Previous missing PSV incident,pipe-delimited,evidence,,
 33,api,Is the response complete across multiple pages?,Pagination and API completeness,total_records,evidence,,
+34,files,How many records were in the CSV file?,,CSV output recorded 28 Bronze rows,observation,F_CSV,140|across
+35,files,How many rows did PSV contribute?,,PSV output recorded 28 Bronze rows,observation,F_PSV,140|across
+36,files,How many rows had null timestamps?,,MinIO recorded 5 rows with null timestamps,observation,N_TIMESTAMPS,140|across
+37,api,How many rows had null timestamps?,,API recorded 2 rows with null timestamps,observation,N_TIMESTAMPS,62|across
+38,api,What was the retry count?,,Recorded retry events: 1,evidence,R,Bronze rows
+39,files,What was the retry count?,,Recorded retry events: 1,evidence,R,Bronze rows
+40,files,How many CSV rows had null order IDs?,,CSV output recorded 1 row with null order IDs,observation,N_ORDER_IDS_CSV,140|across
+41,files,How many rows were in the XML file?,,breakdown is unavailable,unknown,,140|across
+42,api,How many retries were recorded?,,Recorded retry events: 1,evidence,R,Bronze rows

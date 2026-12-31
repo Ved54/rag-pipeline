@@ -39,7 +39,6 @@ def test_replay_and_out_of_order(db):
             item = e | {"run_id": "test_replay"}
             assert events.insert(cur, item, str(i)) == "inserted"
             assert events.insert(cur, item, str(i)) == "unchanged"
-        assert events.insert(cur, item | {"ds": "2025-08-04", "attempt": 3}, "k") == "rejected"
         f = facts(db, events.FILES, "test_replay")
         assert [d["missing"] for d in f["discoveries"]] == [["psv"], []]
         assert len(f["timeline"]) == 9 and f["outputs"][0]["total"] == 140
@@ -56,6 +55,10 @@ def test_replay_and_out_of_order(db):
         assert f["outputs"][0]["total"] is None
         assert "B" not in f["evidence"]
         assert "do not reconcile" in f["evidence"]["S"]
+        assert events.insert(cur, item | {"ds": "2025-08-04", "attempt": 3}, "k") == "rejected"
+        f = facts(db, events.FILES, "test_replay")
+        assert f["reconciliation"]["status"] == "partition_conflict"
+        assert f["ds"] is None and not f["outputs"] and not f["evidence"]
 
 
 def test_incomplete_discovery_does_not_invent_rows(db):

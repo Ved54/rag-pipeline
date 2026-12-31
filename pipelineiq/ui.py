@@ -36,7 +36,7 @@ with st.sidebar:
     st.title("PipelineIQ")
     st.caption("SALES OPERATIONS   /   LOCAL")
     runs = call("runs")
-    labels = {f"{r['ds']} · {r['dag_id']} · {r['run_id']}": r for r in runs}
+    labels = {f"{r['ds'] or 'Conflicting dates'} · {r['dag_id']} · {r['run_id']}": r for r in runs}
     labels["Search all runbooks"] = None
     run = labels[st.selectbox("Investigate a run", list(labels))]
     args = {}
@@ -97,10 +97,13 @@ if st.session_state.result:
     report = result["report"]
     if report:
         status = report["reconciliation"]
+        if report["contested_retry"]:
+            st.warning("Retry cause contested. Inspect the competing reports in the timeline.")
         if report["warning"]:
             st.warning(report["warning"])
+    if report and not result.get("metric"):
         a, b, c = st.columns(3)
-        a.metric("Recorded retries", report["retry_events"])
+        a.metric("Recorded retries", report["retry_events"] if report["ds"] else "Unknown")
         b.metric(
             "Distinct destinations",
             status["destinations"] if status["destinations"] is not None else "Disputed",
@@ -108,7 +111,9 @@ if st.session_state.result:
         c.metric(
             "Bronze rows observed", status["total"] if status["total"] is not None else "Unknown"
         )
-        st.caption(f"{report['dag_id']} · {report['ds']} · {status['status'].replace('_', ' ')}")
+        st.caption(
+            f"{report['dag_id']} · {report['ds'] or 'Conflicting dates'} · {status['status'].replace('_', ' ')}"
+        )
     with st.container(border=True):
         st.subheader(asked)
         if result["notice"] and (not report or result["notice"] != report["warning"]):
@@ -117,7 +122,9 @@ if st.session_state.result:
             st.write(f"`{item['id']}`  **{item['kind']}**  {item['text']}")
         st.caption(f"{result['method']} · {result['retrieval']} retrieval")
     if any(p["stale"] for p in result["sources"]):
-        st.warning("A refresh failed. Check the last published revision before acting.")
+        st.warning(
+            "A newer revision is pending or a refresh failed. Check the last published revision before acting."
+        )
     for i, p in enumerate(result["sources"], 1):
         with st.expander(f"K{i}   ·   {p['citation']}"):
             st.text(p["body"])

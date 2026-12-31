@@ -126,6 +126,7 @@ def test_unavailable_generation_keeps_warning(db, monkeypatch):
     [
         ("How can I clear tasks after checking the inputs?", "files", "replay"),
         ("Should I validate a page total?", "api", "api"),
+        ("How much data should arrive per input?", "files", "delivery"),
     ],
 )
 def test_advice_is_not_execution_or_measurement(db, q, scope, doc):
@@ -143,7 +144,7 @@ def test_conflicting_date_same_identity(db):
         | {"output_uri": event["metrics"]["output_uri"].replace("2025-06-02", "2025-06-03")},
     }
     load(db, "dates", [event, alt])
-    assert facts(db, events.API, "dates")["reconciliation"]["status"] == "disputed"
+    assert facts(db, events.API, "dates")["reconciliation"]["status"] == "partition_conflict"
 
 
 def test_legacy_invalid_measurement(db):
@@ -167,3 +168,105 @@ def test_replay_count_and_comparison(db):
     assert result["answer"][0]["id"] == "B"
     result = answer(db, "Show expected vs actual row counts", *CASES["files"], False)
     assert result["answer_type"] == "comparison"
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_conflicting_dates_survive_later_success(db, reverse):
+    event = API[1]
+    other = event | {
+        "attempt": 3,
+        "ds": "2025-06-03",
+        "metrics": event["metrics"]
+        | {
+            "row_count": 620,
+            "output_uri": event["metrics"]["output_uri"].replace("06-02", "06-03"),
+        },
+    }
+    pair = [other, event] if reverse else [event, other]
+    load(db, "dates", pair + pair + [event | {"attempt": 4}])
+    load(db, "independent", [event])
+    report = facts(db, events.API, "dates")
+    assert report["reconciliation"]["status"] == "partition_conflict"
+    assert report["reconciliation"]["total"] is report["ds"] is None
+    assert not report["evidence"] and not report["outputs"]
+    assert len(report["timeline"]) == 3
+    assert facts(db, events.API, "independent")["reconciliation"]["total"] == 62
+
+
+@pytest.mark.parametrize(
+    "extra", ["Recorded retry events: 10.", "Retry count was 10.", "10 retries."]
+)
+def test_retry_contradiction_fails(db, extra):
+    case = next(
+        c
+        for c in csv.DictReader(Path("incident-eval.csv").read_text().splitlines())
+        if c["id"] == "15"
+    )
+    result = answer(db, case["question"], *CASES["files"], False)
+    assert valid_answer(case, result)
+    item = result["answer"][0]
+    original = item["text"]
+    for text in (extra, original + " " + extra):
+        item["text"] = result["report"]["evidence"]["R"] = text
+        assert not valid_answer(case, result)
+
+
+@pytest.mark.parametrize("scope", ["files", "api"])
+def test_counts_match_question_without_generation(db, scope):
+    for case in csv.DictReader(Path("incident-eval.csv").read_text().splitlines()):
+        if case["scope"] == scope and int(case["id"]) >= 34:
+            result = answer(db, case["question"], *CASES[scope], False)
+            assert valid_answer(case, result), result["answer"]
+
+
+@pytest.mark.parametrize(
+    "q",
+    [
+        "How many rows did TSV contribute?",
+        "How many CSV files landed?",
+        "What was the output count?",
+        "What was the retry count for the first task?",
+        "How many rows were retried?",
+        "How many rows were from India?",
+        "How many records per file?",
+        "How many unique rows landed?",
+        "How many CSV and PSV rows were there?",
+        "How many rows had null values?",
+        "How many rows had both null timestamps and missing order IDs?",
+    ],
+)
+def test_unsupported_breakdown(db, q):
+    result = answer(db, q, *CASES["files"], False)
+    assert result["notice"] and not result["answer"] and not result["sources"]
+
+
+def test_missing_file_does_not_return_run_count(db):
+    load(db, "no_csv", FILES[:3] + FILES[4:-1])
+    result = answer(db, "How many rows were in the CSV file?", events.FILES, "no_csv", False)
+    assert result["answer_type"] == "unknown" and not result["answer"]
+    assert "B" not in result["report"]["evidence"]
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_contested_http_cause_does_not_taint_later_success(db, reverse):
+    pair = [API[0], API[0] | {"metrics": {"http_status": 503}}]
+    load(db, "retry-conflict", (pair[::-1] if reverse else pair) + [API[1]])
+    for question in (
+        "Which HTTP code caused the retry?",
+        "Was it HTTP 429?",
+        "What was the retry count?",
+    ):
+        result = answer(db, question, events.API, "retry-conflict", False)
+        (item,) = result["answer"]
+        assert item["id"] == "R" and "contested" in item["text"]
+        assert "429" not in item["text"] and "503" not in item["text"]
+        assert result["report"]["retry_events"] == 1
+        assert result["report"]["reconciliation"]["total"] == 62
+
+
+def test_disagreeing_null_summary_withholds_only_affected_metric(db):
+    summary = FILES[-1] | {"metrics": FILES[-1]["metrics"] | {"total_null_timestamps": 3}}
+    load(db, "null-conflict", FILES[:-1] + [summary])
+    result = answer(db, "How many rows had null timestamps?", events.FILES, "null-conflict", False)
+    assert result["answer_type"] == "unknown" and not result["answer"]
+    assert result["report"]["reconciliation"]["total"] == 140
